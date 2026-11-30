@@ -678,7 +678,16 @@
     video.addEventListener("error", onVideoError);
     watchNativeControls(video, adapter);
     if (useHls) {
-      hls = new window.Hls(live ? { liveSyncDurationCount: 3 } : startAt > 0 ? { startPosition: startAt } : {});
+      // maxAudioFramesDrift: at a discontinuity (every place the server cut an ad
+      // out) the audio of the next segment starts ~70 ms before its video, which
+      // hls.js reads as a gap and fills with silent AAC frames. With no CODECS in
+      // the playlist those are HE-AAC frames, and in an AAC-LC stream they leave
+      // Chromium's decoder producing distorted audio until it is rebuilt (a long
+      // pause, a seek). 8 frames (~186 ms) keeps hls.js from filling such gaps.
+      const hlsConfig = { maxAudioFramesDrift: 8 };
+      if (live) hlsConfig.liveSyncDurationCount = 3;
+      else if (startAt > 0) hlsConfig.startPosition = startAt;
+      hls = new window.Hls(hlsConfig);
       hls.on(window.Hls.Events.ERROR, (_event, data) => {
         if (!data) return;
         // Non-fatal errors are retried by hls.js; keep them in the console for triage.
