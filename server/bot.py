@@ -28,7 +28,6 @@ import json
 import logging
 import os
 import re
-import secrets
 import signal
 import time
 from collections import defaultdict
@@ -74,16 +73,16 @@ import tv_stream
 from tv_channels import Channel, ChannelTable, parse_sources_env as parse_tv_lists
 import qa_log
 from qa_log import QaLog
-from vod_playlist import PlaylistError
-from vod_search import SearchUnavailable, VodSearch, parse_sources_env
+from vod_search import VodSearch, parse_sources_env
 from geoip import BlockLog, GeoDB, parse_allowed
 from sysstats import SystemStats
 from watch_progress import ProgressRecorder, ProgressStore
 from watch_requests import DAILY_LIMIT as REQUEST_DAILY_LIMIT, RequestStore
-from watch_rooms import RoomManager, RoomsFull, TvRoomsFull
+from watch_rooms import RoomManager
 from watch_store import RoomStore
-from watch_server import TvUnavailable, WatchServer, load_admin_key
-from watch_sources import QUALITY_QN, Sources, VideoUnavailable, find_link
+from watch_server import WatchServer, load_admin_key
+from watch_service import Creator, ServiceError, WatchService
+from watch_sources import QUALITY_QN, Sources, find_link
 from watch_ui import (HOST_LINK_FAILED, PICK_PREPARING, CardStore, PendingSearch, PickSelect, RequestButton, WatchUI,
                       build_pick_embeds, build_pick_view, build_want_view, host_link_text, search_header,
                       card_text, build_view as build_watch_view)
@@ -239,6 +238,7 @@ class MeeseeksBot(discord.Client):
     report_channel_id: int | None = None     # 私信汇报频道（QA_REPORT_CHANNEL_ID）
     progress: ProgressStore | None = None
     tv_table: ChannelTable | None = None     # 电视直播的频道表：WATCH_TV_LISTS 为空时为 None
+    watch_service: WatchService | None = None   # 一起看的搜索和开房（App 的接口也用它）；没给就按上面几项现建
     _watch_ready = False
 
     def __init__(self, registry: Registry, analyzer: Analyzer | None, recognizer: Recognizer,
@@ -253,7 +253,8 @@ class MeeseeksBot(discord.Client):
                  watch_ui: WatchUI | None = None, watch_sources: Sources | None = None,
                  vod_search: VodSearch | None = None, watch_server: WatchServer | None = None,
                  progress: ProgressStore | None = None, tv_table: ChannelTable | None = None,
-                 qa_log: QaLog | None = None, report_channel_id: int | None = None):
+                 qa_log: QaLog | None = None, report_channel_id: int | None = None,
+                 watch_service: WatchService | None = None):
         intents = discord.Intents.default()
         intents.message_content = True
         super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions(everyone=False, roles=False))
@@ -287,6 +288,7 @@ class MeeseeksBot(discord.Client):
         self.watch_sources = watch_sources
         self.vod_search, self.watch_server, self.progress = vod_search, watch_server, progress
         self.tv_table = tv_table
+        self.watch_service = watch_service
         self.qa_log, self.report_channel_id = qa_log, report_channel_id
         if watch_ui is not None:
             watch_ui.edit = self.edit_watch
@@ -622,10 +624,11 @@ class MeeseeksBot(discord.Client):
         if ui is None or sources is None:
             await message.reply("一起看功能没有启用。")
             return
+        service = self._watch_service()
         if find_link(arg) is None:
             channels: list[Channel] = []
-            if self.tv_table is not None and self.watch_server is not None and len(arg.strip()) >= 2:
-                m = self.tv_table.match(arg)
+            m = service.match_tv(arg)
+            if m is not None:
                 if m.exact is not None:          # 台名精确匹配：直接开电视房间
                     await self._open_tv(message, m.exact)
                     return
@@ -633,13 +636,9 @@ class MeeseeksBot(discord.Client):
             await self._watch_search(message, arg, channels)
             return
         try:
-            video = await sources.resolve(arg)
-            room = ui.rooms.create(message.channel.id, message.author.id, message.author.display_name, video)
-        except VideoUnavailable as e:
-            await message.reply(str(e))
-            return
-        except RoomsFull as e:
-            await message.reply(f"B 站房间已满（最多 {e.limit} 个），请稍后再试或换 YouTube 视频")
+            room = await service.create_link(arg, self._creator(message))
+        except ServiceError as e:            # 视频放不了 / B 站房间已满
+            await message.reply(e.message)
             return
         delivered = await self._send_host_link(room, message.author)
         try:
@@ -656,6 +655,18 @@ class MeeseeksBot(discord.Client):
                 await message.reply(HOST_LINK_FAILED, allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException:
                 log.exception("Could not post the host-link notice in channel %s", message.channel.id)
+
+    def _watch_service(self) -> WatchService:
+        """main() 构造好交进来；没有（测试里直接设各项）就按当前的各项建一个。"""
+        if self.watch_service is None:
+            ui = self.watch_ui
+            self.watch_service = WatchService(ui.rooms, self.watch_server, self.watch_sources, self.vod_search,
+                                              self.tv_table, self.progress, getattr(ui, "requests", None))
+        return self.watch_service
+
+    @staticmethod
+    def _creator(message: discord.Message) -> Creator:
+        return Creator(message.channel.id, message.author.id, message.author.display_name)
 
     async def _send_host_link(self, room, user: discord.abc.User, interaction: discord.Interaction | None = None) -> bool:
         """把房主链接单独发给发起人：有交互就 ephemeral 回复，否则（或失败时）私信。发不出去返回 False。"""
@@ -675,30 +686,26 @@ class MeeseeksBot(discord.Client):
 
     async def _watch_search(self, message: discord.Message, arg: str, channels: Sequence[Channel] = ()) -> None:
         """按片名搜影视；channels 是部分匹配的电视台，和影视结果放在同一个选单里（台在前）。"""
-        ui, search = self.watch_ui, self.vod_search
+        ui, service = self.watch_ui, self._watch_service()
         channels = list(channels)
-        if search is None or self.watch_server is None:
-            search = None
-            if not channels:
-                await message.reply("按片名搜索没有启用，请贴 B 站或 YouTube 链接")
-                return
+        if not service.search_enabled and not channels:
+            await message.reply("按片名搜索没有启用，请贴 B 站或 YouTube 链接")
+            return
         if not 1 <= len(arg) <= 50:
             await message.reply(WATCH_USAGE)
             return
-        shows = []
-        if search is not None:
-            try:
-                shows = await search.search(arg)
-            except SearchUnavailable as e:
-                if not channels:
-                    await message.reply(e.message)
-                    return
-        if not shows and not channels:
+        try:
+            result = await service.search(arg, message.channel.id, channels)
+        except ServiceError as e:            # 资源站查不了（又没有台）
+            await message.reply(e.message)
+            return
+        shows = result.shows
+        if not shows and not result.channels:
             await message.reply(f"没找到「{arg}」", view=build_want_view(arg),
                                 allowed_mentions=discord.AllowedMentions.none())
             return
-        p = PendingSearch(secrets.token_urlsafe(12), message.author.id, arg, shows, message.channel.id, None,
-                          message, ui.clock(), channels=channels)
+        p = PendingSearch(result.token, message.author.id, arg, shows, message.channel.id, None,
+                          message, ui.clock(), channels=result.channels)
         try:
             sent = await message.reply(search_header(arg, message.author.mention),
                                        view=build_pick_view(p, self.progress),
@@ -711,20 +718,18 @@ class MeeseeksBot(discord.Client):
         ui.add_search(p)
 
     async def _create_vod_room(self, p: PendingSearch, index: int) -> None:
-        ui, server = self.watch_ui, self.watch_server
+        ui = self.watch_ui
         show = p.shows[index]
-        resume = self.progress.get(p.channel_id, show.key) if self.progress is not None else None
         try:
-            video, playlist = await server.prepare_vod(show, 0, show.start_line(), resume=resume)
-            room = ui.rooms.create(p.channel_id, p.requester_id, p.origin_message.author.display_name, video)
-        except PlaylistError as e:
-            await self._edit_search(p, e.text)      # 带上每条线路不能播的原因
+            room = await self._watch_service().create_vod(
+                show, Creator(p.channel_id, p.requester_id, p.origin_message.author.display_name))
+        except ServiceError as e:
+            await self._edit_search(p, e.message)   # 带上每条线路不能播的原因
             return
         except Exception:
             log.exception("Could not prepare a vod room for %r", show.title)
             await self._edit_search(p, "出错了，请稍后再试")
             return
-        server.attach_playlist(room, playlist)
         delivered = await self._send_host_link(room, p.origin_message.author, p.interaction)
         try:
             card = await p.origin_message.reply(card_text(room, ui.rooms.clock()),
@@ -742,9 +747,9 @@ class MeeseeksBot(discord.Client):
     async def _open_tv(self, message: discord.Message, channel: Channel) -> None:
         """台名精确匹配：先回一条「正在准备…」，探到能播的源再建房发卡片，最后把那条改成结果。"""
         try:
-            self.watch_ui.rooms.check_tv()       # 名额已满就别让人等探测
-        except TvRoomsFull as e:
-            await message.reply(str(e), allowed_mentions=discord.AllowedMentions.none())
+            self._watch_service().check_tv()     # 名额已满就别让人等探测
+        except ServiceError as e:
+            await message.reply(e.message, allowed_mentions=discord.AllowedMentions.none())
             return
         try:
             status = await message.reply(PICK_PREPARING, allowed_mentions=discord.AllowedMentions.none())
@@ -768,16 +773,12 @@ class MeeseeksBot(discord.Client):
     async def _start_tv(self, origin: discord.Message, channel: Channel,
                         set_status: Callable[[str], Awaitable[None]],
                         interaction: discord.Interaction | None = None) -> None:
-        ui, server = self.watch_ui, self.watch_server
+        ui = self.watch_ui
         try:
-            ui.rooms.check_tv()                  # 探测前先查名额；create 里还会再查一次（防并发）
-            video = await server.prepare_tv(channel)
-            room = ui.rooms.create(origin.channel.id, origin.author.id, origin.author.display_name, video)
-        except TvUnavailable as e:
+            # 探测前先查名额；create 里还会再查一次（防并发）
+            room = await self._watch_service().create_tv(channel, self._creator(origin))
+        except ServiceError as e:            # 没有能播的源 / 直播房间已满
             await set_status(e.message)
-            return
-        except TvRoomsFull as e:
-            await set_status(str(e))
             return
         except Exception:
             log.exception("Could not prepare a tv room for %r", channel.name)
@@ -1201,7 +1202,7 @@ async def main() -> None:
 
     # 一起看：设置了 WATCH_PUBLIC_URL（网页的公网地址）才启用
     watch_url = os.environ.get("WATCH_PUBLIC_URL", "").strip().rstrip("/")
-    watch_ui = watch_sources = watch_server = vod_search = progress = tv_table = tv_session = None
+    watch_ui = watch_sources = watch_server = vod_search = progress = tv_table = tv_session = watch_service = None
     if watch_url:
         sessdata = os.environ.get("BILIBILI_SESSDATA", "").strip()
         if not sessdata:
@@ -1251,6 +1252,9 @@ async def main() -> None:
             tv_table = ChannelTable(state_dir / "tv_channels.json", tv_lists,
                                     prober=functools.partial(tv_stream.probe, tv_session))
             log.info("Live TV enabled with %d channel lists", len(tv_lists))
+        # 搜索和开房：bot 和 App 的接口共用一个
+        watch_service = WatchService(watch_rooms, watch_server, watch_sources, vod_search, tv_table, progress,
+                                     watch_requests)
         log.info("Watch together enabled at %s (max quality %s); admin dashboard at %s/admin (WATCH_ADMIN_KEY %s, "
                  "WATCH_ADMIN_PASSWORD %s)", watch_url, quality, watch_url,
                  "set" if os.environ.get("WATCH_ADMIN_KEY", "").strip() else f"unset: generated key in {state_dir / 'watch_admin_key'}",
@@ -1265,7 +1269,8 @@ async def main() -> None:
                       predictions=prediction_store, prediction_ui=PredictionUI(prediction_store),
                       announce_desk=announce_desk, watch_ui=watch_ui, watch_sources=watch_sources,
                       vod_search=vod_search, watch_server=watch_server, progress=progress, tv_table=tv_table,
-                      qa_log=QaLog(state_dir / "qa_log.jsonl"), report_channel_id=int(report) if report else None)
+                      qa_log=QaLog(state_dir / "qa_log.jsonl"), report_channel_id=int(report) if report else None,
+                      watch_service=watch_service)
     patch_feed.icons = HeroEmojis(bot).for_patch     # 补丁摘要里英雄名旁边的头像
     if watch_server is not None:
         watch_server.channel_name = lambda cid: getattr(bot.get_channel(cid), "name", None)   # 管理后台显示频道名
