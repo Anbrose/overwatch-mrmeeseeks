@@ -381,7 +381,8 @@ async def test_api_geo_blocked():
         return int(ipaddress.IPv4Address(s))
     geo = GeoDB(None, allowed=("AU",))
     geo.set_ranges([(ip4("8.8.8.0"), ip4("8.8.8.255"), "US")], [], fetched_at=1.0)
-    env = await make(geo=geo, blocks=BlockLog(None))
+    blocks = BlockLog(None)
+    env = await make(geo=geo, blocks=blocks)
     try:
         _, auth = await env.login()
         us = {"X-Forwarded-For": "8.8.8.8"}
@@ -392,6 +393,8 @@ async def test_api_geo_blocked():
             r = await getattr(env.client, method)(path, headers={**auth, **us}, **kw)
             check(f"被 GeoIP 拦截 {method} {path}：403 blocked", (await err_of(r)) == (403, "blocked", BLOCKED_MSG))
         check("本机放行", (await env.client.get("/api/me", headers=auth)).status == 200)
+        entry = blocks.entries.get("8.8.8.8")
+        check("拦截记录里没有空房间号", entry is not None and entry.hits > 0 and "" not in entry.rooms and entry.rooms == [])
     finally:
         await env.client.close()
 

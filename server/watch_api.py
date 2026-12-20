@@ -2,7 +2,8 @@
 
 路由（返回都是 JSON；出错统一 {"error": 英文代码, "message": 可直接显示的中文}）：
 - POST /api/auth/redeem {"code"}             邀请码换令牌 → {"token", "name"}；码不对 400 invalid_code；
-                                              同一 IP 失败 REDEEM_MAX_FAILURES 次后锁 REDEEM_LOCK_SECONDS 秒（429）
+                                              同一 IP 在最近 REDEEM_LOCK_SECONDS 秒内失败满 REDEEM_MAX_FAILURES 次就被拒（429），
+                                              直到最早的失败滑出窗口（滑动窗口，不是固定锁一段时间）
 - GET  /api/me                                → {"name"}
 - GET  /api/search?q=                         → {"token", "channels": [{index, name}], "shows": [{index, title, year,
                                               type_name, episode_count, pic, seen}]}；台名精确匹配也只放进 channels
@@ -88,6 +89,8 @@ class WatchAPI:
         """地区限制 → （需要时）令牌 → 调处理函数；ServiceError 按它的状态码返回，其它异常 500。"""
         async def wrapped(request: web.Request) -> web.StreamResponse:
             room_id = normalize_code(request.match_info.get("room_id", ""))
+            if self.service.rooms.get(room_id) is None:
+                room_id = ""        # 只把真实存在的房间记进拦截日志
             if self.geo_block(request, room_id) is not None:
                 return _error(403, "blocked", BLOCKED_MSG)
             args = ()

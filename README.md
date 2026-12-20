@@ -478,7 +478,7 @@ python client\client.py --help
 
 除了 Discord，一起看还有一个自用的 iOS App（TestFlight 内部测试，不上 App Store）。App 和 Discord 共用同一套搜索、开房逻辑（`server/watch_service.py`），App 通过 `/api/*` 访问同一个服务器。
 
-- **邀请码**：在管理后台「App 用户」一栏填名字、Discord 用户 ID 和频道 ID（续看进度记在这个频道里），点「新建并生成邀请码」。邀请码 8 位、7 天内有效、只能用一次，只在生成时显示一次；「重新邀请」会让旧邀请码失效，「作废」会让令牌和邀请码一起失效。用户在 App 里输入邀请码换到令牌，之后请求都带 `Authorization: Bearer <令牌>`。每人只有一个有效令牌，重新兑换会让旧令牌失效。服务器只存令牌和邀请码的 SHA-256 摘要（`STATE_DIR/watch_app_users.json`），不存明文，也不写日志。同一 IP 兑换失败 10 次后锁 15 分钟。
+- **邀请码**：在管理后台「App 用户」一栏填名字、Discord 用户 ID 和频道 ID（续看进度记在这个频道里），点「新建并生成邀请码」。邀请码 8 位、7 天内有效、只能用一次，只在生成时显示一次；「重新邀请」会让旧邀请码失效，「作废」会让令牌和邀请码一起失效。用户在 App 里输入邀请码换到令牌，之后请求都带 `Authorization: Bearer <令牌>`。每人只有一个有效令牌，重新兑换会让旧令牌失效。服务器只存令牌和邀请码的 SHA-256 摘要（`STATE_DIR/watch_app_users.json`），不存明文，也不写日志。同一 IP 在最近 15 分钟内兑换失败满 10 次就会被拒绝（滑动窗口：最早的失败滑出 15 分钟后即可再试）。
 - **接口**（出错统一 `{"error": 英文代码, "message": 中文提示}`；被地区限制拦住的返回 403 `blocked`）：
   - `POST /api/auth/redeem`：邀请码换令牌
   - `GET /api/me`：当前用户
@@ -487,7 +487,7 @@ python client\client.py --help
   - `GET /api/rooms/{room_id}`：房间标题和片源（不需要令牌，不返回成员和房主密钥）
   - `POST /api/requests`：「没有我想看的」/「我正在寻找这一部影视资源」，每日限额和 Discord 共用
   - `GET /.well-known/apple-app-site-association`：Universal Links 用，需要设置 `WATCH_APPLE_APP_ID`
-- **房主找回**：App 开的房间，创建者可以反复用房主链接里的密钥找回房主身份（App 重装、换设备、断线都不会丢房主）；Discord 开的房间仍然是房主链接只能用一次。
+- **房主找回**：App 开的房间，创建者可以反复用房主链接里的密钥找回房主身份（只要创建者从同一个 App 安装里重新打开这个房间，就能拿回房主，因为 App 保存着房主链接；重装 App 或换设备会丢失）；Discord 开的房间仍然是房主链接只能用一次。
 - **锁屏控制**：网页播放器接了 Media Session，iPhone 锁屏和控制中心显示片名，播放 / 暂停按房间权限生效（没有控制权就是无操作），锁屏上不提供快进快退。
 - **Universal Links**：在服务器 `.env` 设 `WATCH_APPLE_APP_ID` 后，`https://watch.pigdogie.com.au/.well-known/apple-app-site-association` 返回 JSON，装了 App 的 iPhone 打开 `/r/<房间号>` 链接会直接进 App。Caddy 对 `watch.pigdogie.com.au` 整站反代，`/.well-known/` 不需要额外配置。
 

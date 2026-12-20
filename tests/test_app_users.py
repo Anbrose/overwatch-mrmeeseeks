@@ -35,7 +35,8 @@ def test_create_and_redeem():
     got = s.redeem(code.upper())
     check("redeem returns user+token", got is not None and got[0].id == user.id)
     check("verify token", s.verify(got[1]).id == user.id)
-    check("redeem tolerates spaces and dashes", s.redeem(" " + code[:4] + "-" + code[4:]) is None)  # already used
+    u3, c3 = s.create("c", 3, 4)
+    check("redeem tolerates spaces, dashes, case", s.redeem(" " + c3[:4].upper() + "-" + c3[4:] + " ") is not None)
     u2, c2 = s.create("b", 1, 2)
     check("dashed code ok", s.redeem(c2[:4] + "-" + c2[4:]) is not None)
     check("unknown token", s.verify("nope") is None)
@@ -88,6 +89,42 @@ def test_revoked_token():
     check("all lists revoked", [u.revoked for u in s.all()] == [True])
 
 
+def test_revoked_invite_and_ttl_boundary():
+    clock = Clock()
+    s = au.AppUserStore(None, clock=clock)
+    user, code = s.create("a", 1, 2)
+    s.revoke(user.id)
+    check("revoked user's invite cannot be redeemed", s.redeem(code) is None)
+    _, c2 = s.create("b", 1, 2)
+    clock.t += au.INVITE_TTL
+    check("redeem at exactly INVITE_TTL succeeds", s.redeem(c2) is not None)
+    _, c3 = s.create("c", 1, 2)
+    clock.t += au.INVITE_TTL + 1
+    check("redeem at INVITE_TTL + 1 fails", s.redeem(c3) is None)
+
+
+def test_bad_row_and_bad_file():
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "u.json"
+        s = au.AppUserStore(p)
+        user, code = s.create("good", 1, 2)
+        import json
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        raw["users"].append({"id": "bad", "discord_user_id": "x"})
+        p.write_text(json.dumps(raw), encoding="utf-8")
+        s2 = au.AppUserStore(p)
+        check("bad row skipped, good row kept", [u.id for u in s2.all()] == [user.id])
+        check("good row's invite still redeemable", s2.redeem(code) is not None)
+        s2.create("another", 3, 4)
+        s3 = au.AppUserStore(p)
+        check("create() keeps good row on disk", user.id in [u.id for u in s3.all()] and len(s3.all()) == 2)
+        q = Path(d) / "g.json"
+        q.write_text("{not json", encoding="utf-8")
+        s4 = au.AppUserStore(q)
+        moved = [f for f in os.listdir(d) if f.startswith("g.json.bad-")]
+        check("garbage file moved aside to .bad-", s4.all() == [] and len(moved) == 1 and not q.exists())
+
+
 def test_persist():
     with tempfile.TemporaryDirectory() as d:
         p = Path(d) / "sub" / "app_users.json"
@@ -112,6 +149,8 @@ if __name__ == "__main__":
     test_reinvite_replaces_token()
     test_reinvite_voids_old_code()
     test_revoked_token()
+    test_revoked_invite_and_ttl_boundary()
+    test_bad_row_and_bad_file()
     test_persist()
     failed = [n for n, ok in results if not ok]
     print(f"\n{len(results) - len(failed)}/{len(results)} passed")

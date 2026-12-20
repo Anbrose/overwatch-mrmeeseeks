@@ -140,6 +140,7 @@ JOIN_ERROR = '<p class="err">没有这个房间，看看房间号有没有输错
 _CODE_JUNK = re.compile(r"[^a-z0-9]")
 CHANGING_MSG = "正在换视频，请稍候"
 HOST_CHANGED = "房主现在是「{name}」"
+HOST_RETURNED = "房主回来了"
 NO_TV_SOURCE = "这个台暂时没有能播的源"
 TV_SWITCHED = "已切换片源"
 TV_PREPARE_TIMEOUT = 20.0    # 开一个台（依次探测候选源）的总时限（秒）
@@ -857,6 +858,7 @@ class WatchServer:
         if room is None:
             await end()
             return ws
+        prev_host = room.host_id
         member = self.rooms.connect(room_id, viewer_id if isinstance(viewer_id, str) else None,
                                     key if isinstance(key, str) else None)
         conn = _Conn(ws, room_id, member.viewer_id, ua=ua[:300])
@@ -869,6 +871,10 @@ class WatchServer:
                        "is_host": is_host, "can_control": can_control})
             conn.push(self._state_msg(room))
             conn.push(self._members_msg(room))
+            if prev_host is not None and prev_host != member.viewer_id and room.host_id == member.viewer_id:
+                back = {"type": "notice", "message": HOST_RETURNED}     # App 房间创建者用密钥找回房主
+                for c in self.conns.get(room_id, ()):
+                    c.push(back)
             async for msg in ws:
                 data = self._parse(msg)
                 if data is not None:

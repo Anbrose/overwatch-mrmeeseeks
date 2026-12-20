@@ -58,18 +58,30 @@ class AppUserStore:
             return
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-            rows: dict[str, dict] = {}
-            for r in raw.get("users", []):
+            items = raw.get("users", [])
+            if not isinstance(items, list):
+                raise TypeError("users is not a list")
+        except FileNotFoundError:
+            return
+        except Exception:
+            # 整个文件读不了：挪到一边留作取证，别让下一次保存把它覆盖掉
+            bad = self.path.with_name(f"{self.path.name}.bad-{int(self.clock())}")
+            try:
+                os.replace(self.path, bad)
+            except OSError:
+                bad = None
+            log.error("Could not read %s; moved aside to %s and starting with no app users", self.path, bad)
+            return
+        rows: dict[str, dict] = {}
+        for i, r in enumerate(items):
+            try:
                 user = AppUser(str(r["id"]), str(r.get("name", "")), int(r["discord_user_id"]),
                                int(r["channel_id"]), float(r["created_at"]), bool(r.get("revoked", False)))
                 rows[user.id] = {"user": user, "token_hash": str(r.get("token_hash") or ""),
                                  "invite_hash": str(r.get("invite_hash") or ""),
                                  "invite_expires": float(r.get("invite_expires") or 0)}
-        except FileNotFoundError:
-            return
-        except (OSError, ValueError, TypeError, KeyError, AttributeError):
-            log.warning("Could not read %s; starting with no app users", self.path)
-            return
+            except Exception:
+                log.warning("Skipping malformed app user row %d in %s", i, self.path)
         self._rows = rows
 
     def _save(self) -> None:

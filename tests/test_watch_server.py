@@ -320,6 +320,29 @@ async def test_ws_flow():
         await client.close()
 
 
+async def test_host_reclaim_notice():
+    rooms, sources, server, client = await make()
+    try:
+        room = rooms.create(1, 2, "发起人", yt(duration=300.0), app_user="u1")
+        rid = room.room_id
+        a, wa = await hello(client, rid, key=room.owner_key)
+        b, wb = await hello(client, rid)
+        bpub = rooms.get(rid).members[wb["viewer_id"]].public_id
+        await a.send_json({"type": "transfer", "target": bpub})
+        await recv_type(b, "notice")
+        await a.close()
+        await drain(b)
+        a2, wa2 = await hello(client, rid, viewer_id=wa["viewer_id"], key=room.owner_key)
+        nb = await recv_type(b, "notice")
+        na = await recv_type(a2, "notice")
+        check("创建者找回房主：host 回到创建者", room.host_id == wa["viewer_id"] and wa2["is_host"] is True)
+        check("找回房主：所有人收到“房主回来了”", nb and nb["message"] == "房主回来了" and na and na["message"] == "房主回来了")
+        await b.close()
+        await a2.close()
+    finally:
+        await client.close()
+
+
 async def test_duration_and_no_change_video():
     rooms, sources, server, client = await make()
     try:
@@ -1859,6 +1882,7 @@ async def test_tv_manual_same():
 async def main():
     await test_ws_flow()
     await test_duration_and_no_change_video()
+    await test_host_reclaim_notice()
     await test_bili_proxy()
     await test_pages()
     test_build_mpd()
