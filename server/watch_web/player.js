@@ -1850,6 +1850,7 @@
         clearInterval(pingTimer);
         pingTimer = setInterval(sendPing, PING_MS);
         renderControls();
+        updateMediaSession();
         break;
       }
       case "pong":
@@ -1861,6 +1862,7 @@
       case "you":
         me = { ...me, isHost: !!msg.is_host, canControl: !!msg.can_control };
         renderControls();
+        updateMediaSession();
         break;
       case "members": {
         const list = Array.isArray(msg.members) ? msg.members : [];
@@ -1935,6 +1937,29 @@
     if (firstState && !started) ui.start.hidden = false;
     renderControls();
     syncTick();
+    updateMediaSession();
+  }
+
+  // ---------------------------------------------------------------- lock-screen controls
+  // Media Session follows the room permissions: play/pause reuse the page's own
+  // send path (togglePlay -> sendControl); seeking is never offered on the lock screen.
+  function updateMediaSession() {
+    if (!("mediaSession" in navigator)) return;
+    const ms = navigator.mediaSession;
+    try {
+      const title = (room && room.video && room.video.title) || "";
+      if (title && typeof MediaMetadata === "function") {
+        ms.metadata = new MediaMetadata({ title, artist: "一起看" });
+      }
+    } catch (e) { /* ignore */ }
+    const handlers = {
+      play: me.canControl ? () => { if (room && !room.playing) togglePlay(); } : null,
+      pause: me.canControl ? () => { if (room && room.playing) togglePlay(); } : null,
+      seekbackward: null, seekforward: null, seekto: null,
+    };
+    for (const [action, fn] of Object.entries(handlers)) {
+      try { ms.setActionHandler(action, fn); } catch (e) { /* unsupported action */ }
+    }
   }
 
   // ---------------------------------------------------------------- boot
