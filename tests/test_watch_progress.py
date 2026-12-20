@@ -56,6 +56,39 @@ def test_store_roundtrip():
         check("同一个 key 覆盖旧记录", ProgressStore(path).get(1, "k1") == p3)
 
 
+def test_store_app_scope():
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "watch_progress.json"
+        s = ProgressStore(path)
+        pa = Progress("a", 1, 100.0, 1.0)
+        pc = Progress("c", 2, 200.0, 2.0)
+        check("app: scope records", s.record("app:u1", "k1", pa) and s.record(5, "k1", pc))
+        check("app: independent of channel", s.get("app:u1", "k1") == pa and s.get(5, "k1") == pc
+              and s.get("app:u2", "k1") is None)
+        s2 = ProgressStore(path)
+        check("app: reloaded", s2.get("app:u1", "k1") == pa and s2.get(5, "k1") == pc)
+        for bad in ("bad", "5", None, 1.5, b"app:x"):
+            try:
+                s.record(bad, "k1", pa)
+                ok = False
+            except ValueError:
+                ok = True
+            check(f"bad scope {bad!r} raises ValueError", ok)
+        try:
+            s.get("bad", "k1")
+            ok = False
+        except ValueError:
+            ok = True
+        check("get with bad scope raises ValueError", ok)
+        path.write_text(json.dumps({"app:u1": {"k": {"title": "t", "episode": 0, "position": 50, "updated_at": 1}},
+                                    "bad": {"k": {"title": "t", "episode": 0, "position": 50, "updated_at": 1}},
+                                    "7": {"k": {"title": "t", "episode": 0, "position": 50, "updated_at": 1}}}),
+                        encoding="utf-8")
+        s3 = ProgressStore(path)
+        check("load skips invalid keys, keeps app: and ints", s3.get("app:u1", "k") is not None
+              and s3.get(7, "k") is not None and set(s3.data) == {"app:u1", "7"})
+
+
 def test_store_min_position():
     with tempfile.TemporaryDirectory() as d:
         path = Path(d) / "p.json"
@@ -238,6 +271,7 @@ def test_titled_progress():
 
 if __name__ == "__main__":
     test_store_roundtrip()
+    test_store_app_scope()
     test_store_min_position()
     test_store_corrupt()
     test_recorder_events()

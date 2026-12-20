@@ -1850,6 +1850,7 @@
         clearInterval(pingTimer);
         pingTimer = setInterval(sendPing, PING_MS);
         renderControls();
+        updateMediaSession();
         break;
       }
       case "pong":
@@ -1861,6 +1862,7 @@
       case "you":
         me = { ...me, isHost: !!msg.is_host, canControl: !!msg.can_control };
         renderControls();
+        updateMediaSession();
         break;
       case "members": {
         const list = Array.isArray(msg.members) ? msg.members : [];
@@ -1935,6 +1937,34 @@
     if (firstState && !started) ui.start.hidden = false;
     renderControls();
     syncTick();
+    updateMediaSession();
+  }
+
+  // ---------------------------------------------------------------- lock-screen controls
+  // Media Session follows the room permissions: play/pause reuse the page's own
+  // send path (togglePlay -> sendControl); seeking is never offered on the lock screen.
+  let mediaSessionTitle = null;
+  function updateMediaSession() {
+    if (!("mediaSession" in navigator)) return;
+    const ms = navigator.mediaSession;
+    try {
+      const title = (room && room.video && room.video.title) || "";
+      if (title && title !== mediaSessionTitle && typeof MediaMetadata === "function") {
+        ms.metadata = new MediaMetadata({ title, artist: "一起看" });
+        mediaSessionTitle = title;
+      }
+    } catch (e) { /* ignore */ }
+    // A null handler falls back to the browser default (Safari would play/pause the
+    // element locally), so "disabled" is a no-op handler.
+    const noop = () => {};
+    const handlers = {
+      play: me.canControl ? () => { if (room && !room.playing) togglePlay(); } : noop,
+      pause: me.canControl ? () => { if (room && room.playing) togglePlay(); } : noop,
+      seekbackward: noop, seekforward: noop, seekto: noop,
+    };
+    for (const [action, fn] of Object.entries(handlers)) {
+      try { ms.setActionHandler(action, fn); } catch (e) { /* unsupported action */ }
+    }
   }
 
   // ---------------------------------------------------------------- boot

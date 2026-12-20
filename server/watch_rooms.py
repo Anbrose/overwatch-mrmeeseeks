@@ -135,8 +135,15 @@ class Room:
     version: int = 0                      # 每次换视频 +1
     finished_version: int | None = None   # 已经通知过 finished 的 version
     owner_viewer_id: str | None = None    # 用房主链接拿回房主身份的人
+    app_user: str | None = None           # App 用户 id；Discord 开的房间为 None（App 房间的房主密钥可反复找回房主）
     created_at: float = 0.0               # 建房时间（clock），管理后台显示「开了多久」
     now: Callable[[], float] = field(default=time.time, repr=False)
+
+    def progress_scope(self) -> int | str:
+        """续看进度记在哪：没关联 Discord 的 App 房间（channel_id 为 0）按 App 用户，其余按频道。"""
+        if self.app_user and self.channel_id == 0:
+            return f"app:{self.app_user}"
+        return self.channel_id
 
     def present(self) -> list[Member]:
         """在房间里的人：有连接，或断线还在宽限期内；按进房顺序。"""
@@ -221,7 +228,7 @@ class RoomManager:
         return room.host_id is not None and room.host_id == viewer_id
 
     # ---------------- 对外 ----------------
-    def create(self, channel_id, creator_id, creator_name, video: Video) -> Room:
+    def create(self, channel_id, creator_id, creator_name, video: Video, app_user: str | None = None) -> Room:
         self._check_bili(video)
         self._check_tv(video)
         now = self.clock()
@@ -231,7 +238,8 @@ class RoomManager:
                 break
         room = Room(room_id=room_id, channel_id=channel_id, creator_id=creator_id, creator_name=creator_name,
                     owner_key=secrets.token_urlsafe(16), video=video,
-                    playback=Playback(False, 0.0, now), empty_since=now, created_at=now, now=self.clock)
+                    playback=Playback(False, 0.0, now), empty_since=now, created_at=now, now=self.clock,
+                    app_user=app_user)
         self.rooms[room_id] = room
         log.info("watch room %s created: %s %r (channel %s)", room_id, video.source, video.title, channel_id)
         return room
@@ -259,7 +267,7 @@ class RoomManager:
             raise KeyError(room_id)
         now = self.clock()
         # 先判断房主链接再改状态；key 来自网络，非 str 当作没带，按字节比较避免非 ASCII 抛异常
-        claim = (isinstance(key, str) and not room.key_used
+        claim = (isinstance(key, str) and (not room.key_used or room.app_user is not None)
                  and secrets.compare_digest(key.encode("utf-8", "surrogatepass"), room.owner_key.encode("utf-8", "surrogatepass")))
         member = room.members.get(viewer_id) if isinstance(viewer_id, str) else None
         if member is None:

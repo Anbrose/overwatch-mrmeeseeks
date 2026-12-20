@@ -66,7 +66,7 @@ def dump_room(room: Room) -> dict:
     return {
         "room_id": room.room_id, "channel_id": room.channel_id, "creator_id": room.creator_id,
         "creator_name": room.creator_name, "owner_key": room.owner_key, "key_used": room.key_used,
-        "owner_viewer_id": room.owner_viewer_id, "host_id": room.host_id, "message_id": room.message_id,
+        "owner_viewer_id": room.owner_viewer_id, "app_user": room.app_user, "host_id": room.host_id, "message_id": room.message_id,
         "version": room.version, "finished_version": room.finished_version, "created_at": room.created_at,
         "empty_since": room.empty_since,
         "playback": {"playing": room.playback.playing, "position": room.playback.position, "at": room.playback.at},
@@ -131,7 +131,7 @@ def load_room(d: dict, clock, now: float) -> Room:
         key_used=bool(d.get("key_used")), message_id=None if d.get("message_id") is None else int(d["message_id"]),
         version=int(d.get("version", 0)),
         finished_version=None if d.get("finished_version") is None else int(d["finished_version"]),
-        owner_viewer_id=d.get("owner_viewer_id") or None, created_at=float(d.get("created_at") or now), now=clock)
+        owner_viewer_id=d.get("owner_viewer_id") or None, app_user=d.get("app_user") or None, created_at=float(d.get("created_at") or now), now=clock)
     if not room.room_id or not room.owner_key:
         raise ValueError("room without id or owner key")
     for m in d.get("members", []):

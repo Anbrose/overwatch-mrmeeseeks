@@ -42,7 +42,7 @@ def clean_query(query: str) -> str:
 class Request:
     query: str
     kind: str
-    user_id: int
+    user_id: int | str      # Discord 用户 ID；没关联 Discord 的 App 用户是 "app:<id>"
     user_name: str
     channel_id: int
     at: float
@@ -77,13 +77,15 @@ class RequestStore:
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
             date = raw.get("date", "")
-            counts = {str(int(k)): int(v) for k, v in raw.get("counts", {}).items()}
+            counts = {(k if k.startswith("app:") else str(int(k))): int(v) for k, v in raw.get("counts", {}).items()}
             requests = []
             for r in raw.get("requests", []):
                 kind = str(r["kind"])
                 if kind not in KINDS:
                     continue
-                requests.append(Request(str(r["query"]), kind, int(r["user_id"]), str(r.get("user_name", "")),
+                uid = r["user_id"]
+                uid = uid if isinstance(uid, str) and uid.startswith("app:") else int(uid)
+                requests.append(Request(str(r["query"]), kind, uid, str(r.get("user_name", "")),
                                         int(r["channel_id"]), float(r["at"])))
         except FileNotFoundError:
             return
@@ -116,14 +118,14 @@ class RequestStore:
             self.date, self.counts = today, {}
         return self.counts
 
-    def remaining(self, user_id: int) -> int:
+    def remaining(self, user_id: int | str) -> int:
         return max(0, self.limit - self._counts().get(str(user_id), 0))
 
     def _same_day(self, at: float) -> bool:
         return datetime.fromtimestamp(at, _TZ).date().isoformat() == self._today()
 
     # ---------------- 对外 ----------------
-    def add(self, query: str, kind: str, user_id: int, user_name: str, channel_id: int) -> AddResult:
+    def add(self, query: str, kind: str, user_id: int | str, user_name: str, channel_id: int) -> AddResult:
         """记一条。同一个人同一天同一部（按规范化片名）只记一次；超过每日次数返回 limit。"""
         if kind not in KINDS:
             raise ValueError(kind)
@@ -139,7 +141,7 @@ class RequestStore:
         if used >= self.limit:
             return AddResult("limit", 0)
         counts[str(user_id)] = used + 1
-        self.requests.append(Request(query, kind, int(user_id), str(user_name), int(channel_id), self.clock()))
+        self.requests.append(Request(query, kind, user_id if isinstance(user_id, str) else int(user_id), str(user_name), int(channel_id), self.clock()))
         del self.requests[:-MAX_ENTRIES]
         self._save()
         return AddResult("ok", self.remaining(user_id))

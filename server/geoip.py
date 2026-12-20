@@ -350,10 +350,11 @@ class BlockLog:
         e.country = country or e.country
         e.hits += 1
         e.last_at = now
-        if room_id in e.rooms:
-            e.rooms.remove(room_id)
-        e.rooms.append(room_id)
-        del e.rooms[:-5]
+        if room_id:
+            if room_id in e.rooms:
+                e.rooms.remove(room_id)
+            e.rooms.append(room_id)
+            del e.rooms[:-5]
         if len(self.entries) > BLOCK_LOG_MAX:
             for old in sorted(self.entries.values(), key=lambda x: x.last_at)[:len(self.entries) - BLOCK_LOG_MAX]:
                 del self.entries[old.ip]

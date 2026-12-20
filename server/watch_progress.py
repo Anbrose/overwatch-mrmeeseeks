@@ -1,6 +1,6 @@
 """一起看按频道记录的观看进度（只记按片名搜索的 vod 房间），用于下次续看。
 
-存储形状：{"<channel_id>": {"<show key>": {"title", "episode", "position", "updated_at", "label"}}}
+存储形状：{"<channel_id>" 或 "app:<App 用户 id>"（没关联 Discord 的 App 用户）: {"<show key>": {"title", "episode", "position", "updated_at", "label"}}}
 label 只有带名字的分段（综艺的「第3期上」之类，见 Show.numbered）才有：这类片子各线路顺序不同，
 序号 episode 只在当时那条线路上有意义，续看要按 label 找回同一段。
 本模块不依赖 watch_ui（watch_ui 会反过来用它），所以自带时间格式化。
@@ -35,6 +35,28 @@ class Progress:
     label: str = ""    # 带名字的分段的副标题；按顺序编号的剧是 ""
 
 
+APP_SCOPE_PREFIX = "app:"
+
+
+def scope_key(scope) -> str:
+    """进度的范围：int 是 Discord 频道；以 "app:" 开头的字符串是没关联 Discord 的 App 用户。其他都不行。"""
+    if isinstance(scope, bool):
+        raise ValueError(f"bad progress scope {scope!r}")
+    if isinstance(scope, int):
+        return str(scope)
+    if isinstance(scope, str) and scope.startswith(APP_SCOPE_PREFIX) and len(scope) > len(APP_SCOPE_PREFIX):
+        return scope
+    raise ValueError(f"bad progress scope {scope!r}")
+
+
+def _valid_key(key: str) -> bool:
+    try:
+        scope_key(key if key.startswith(APP_SCOPE_PREFIX) else int(key))
+        return True
+    except ValueError:
+        return False
+
+
 class ProgressStore:
     """path=None 时只在内存里。"""
 
@@ -47,11 +69,11 @@ class ProgressStore:
             return {}
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-            return {str(int(ch)): {str(k): Progress(str(v["title"]), int(v["episode"]),
+            return {scope_key(ch if ch.startswith(APP_SCOPE_PREFIX) else int(ch)): {str(k): Progress(str(v["title"]), int(v["episode"]),
                                                     float(v["position"]), float(v["updated_at"]),
                                                     str(v.get("label") or ""))
                                    for k, v in shows.items()}
-                    for ch, shows in raw.items()}
+                    for ch, shows in raw.items() if _valid_key(ch)}
         except FileNotFoundError:
             return {}
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -74,13 +96,14 @@ class ProgressStore:
         except OSError:
             log.exception("Could not write watch progress to %s", self.path)
 
-    def get(self, channel_id: int, key: str) -> Progress | None:
-        return self.data.get(str(int(channel_id)), {}).get(key)
+    def get(self, scope: int | str, key: str) -> Progress | None:
+        return self.data.get(scope_key(scope), {}).get(key)
 
-    def record(self, channel_id: int, key: str, p: Progress) -> bool:
+    def record(self, scope: int | str, key: str, p: Progress) -> bool:
+        k = scope_key(scope)
         if not p.position >= MIN_POSITION:
             return False
-        self.data.setdefault(str(int(channel_id)), {})[key] = p
+        self.data.setdefault(k, {})[key] = p
         self._save()
         return True
 
@@ -105,7 +128,7 @@ class ProgressRecorder:
         self._last[room.room_id] = now
         pos = room.playback.position_at(now, room.video.duration)
         label = "" if vod.show.numbered else vod.show.episode_name(vod.line, vod.episode)
-        self.store.record(room.channel_id, vod.show.key, Progress(vod.show.title, vod.episode, pos, now, label))
+        self.store.record(room.progress_scope(), vod.show.key, Progress(vod.show.title, vod.episode, pos, now, label))
 
     def on_event(self, room: Room, kind: str) -> None:
         if kind == "playback":

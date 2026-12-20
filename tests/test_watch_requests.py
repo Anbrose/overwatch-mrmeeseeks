@@ -72,6 +72,20 @@ def test_quota_and_dedupe():
           and s.all()[0].key == "绝命毒师")
 
 
+def test_app_user_ids():
+    clock = Clock(ts(2026, 10, 25))
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "r.json"
+        s = wr.RequestStore(path, limit=1, clock=clock)
+        check("app: first ok", s.add("绝命毒师", wr.KIND_NO_RESULTS, "app:u1", "小红", 0).status == "ok")
+        check("app: own limit reached", s.add("老友记", wr.KIND_NO_RESULTS, "app:u1", "小红", 0).status == "limit")
+        check("app: separate from int user", s.add("老友记", wr.KIND_NO_RESULTS, 1, "A", 5).status == "ok"
+              and s.remaining("app:u1") == 0 and s.remaining("app:u2") == 1 and s.remaining(1) == 0)
+        s2 = wr.RequestStore(path, limit=1, clock=clock)
+        check("app: user_id stays a string after reload", [r.user_id for r in s2.all()] == ["app:u1", 1]
+              and s2.remaining("app:u1") == 0)
+
+
 def test_persistence():
     with tempfile.TemporaryDirectory() as d:
         p = Path(d) / "sub" / "watch_requests.json"
@@ -131,6 +145,7 @@ def test_group_and_text():
 
 if __name__ == "__main__":
     test_quota_and_dedupe()
+    test_app_user_ids()
     test_persistence()
     test_cap_and_since()
     test_group_and_text()

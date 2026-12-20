@@ -39,6 +39,9 @@
 | `server/tv_stream.py` | 一起看电视直播的流处理：跟进主列表、只选 H.264 且不超过 8 Mbps 的最高清晰度、从 TS 的 PMT 识别 H.265、探测一条地址能不能播（最新分片至少 1 KB） |
 | `server/tv_relay.py` | 一起看电视直播的中继：每个 (房间, 版本) 一个 `LiveStream`，把上游媒体列表改写成只含本站 `/tv/...` 路径的列表（1 秒内的请求合并），按编号转发分片（缓存 12 个、单个上限 20 MB），判定断流（10 秒没有列表、10 秒没有新分片——序号和最后一个分片地址都不变——或连续 3 个分片失败） |
 | `server/watch_server.py` | 一起看 HTTP / WebSocket 服务（aiohttp）：首页（输房间号进房）、房间页、静态文件、同步协议、B 站转流和 MPD、vod 播放列表（带 CORS，给 Chromecast 接收端）、电视直播中继和自动换源（`prepare_tv`）、管理后台（`/admin`，密钥 + 密码登录、房间快照、资源用量）、地区限制的拦截点 |
+| `server/watch_service.py` | 一起看服务层：搜索（影视 + 台名）、台名匹配、建 vod / 电视 / 链接房间、「没有我想看的」记录。Discord bot 和 App 的 `/api/*` 调同一个 `WatchService`；`Creator.app_user` 非空表示 App 开的房间。不依赖 Discord |
+| `server/app_users.py` | App 用户存储（`STATE_DIR/watch_app_users.json`）：管理后台发 8 位邀请码（7 天有效、一次性），App 用邀请码换令牌；令牌和邀请码只存 SHA-256 摘要；每人一个有效令牌；可作废；Discord 关联可选：关联的用户进度按频道、求片按 Discord 用户 ID 与 Discord 共用，没关联的按 `app:<id>` 单独记（房主找回对两者都开放） |
+| `server/watch_api.py` | App 的 HTTP 接口（`setup_api` 挂在 `WatchServer.app` 上）：`/api/*` 和 `/.well-known/apple-app-site-association`，见下方「App 接口」 |
 | `server/watch_ui.py` | 一起看的 Discord 部分：房间卡片（只有公开链接）、房主链接文案（bot 私信或 ephemeral 发给发起人）、搜索选单（`DynamicItem`，含部分匹配的电视台）、人数更新、「没有我想看的」/「我正在寻找这一部影视资源」按钮（`RequestButton`，片名在 custom_id 里） |
 | `server/watch_requests.py` | 「想看但没有」的记录（`STATE_DIR/watch_requests.json`）：每人每天 `WATCH_REQUEST_DAILY_LIMIT` 次（悉尼 0 点重置）、同一天同一部去重、最多 2000 条、按规范化片名合并统计；不依赖 Discord |
 | `server/geoip.py` | 地区限制：下载五大 RIR 的 delegated-extended 分配表（每周刷新，缓存 `geoip.json`）、IP → 国家（v4 用 `array` 二分，v6 用 list）、放行判定（内网 LOCAL 放行，没加载时 `allowed=None` 即不拦）、`client_ip`（代理后取 `X-Forwarded-For` 最后一段）、`BlockLog`（被拦 IP 的编号、国家、房间、次数，`STATE_DIR/watch_blocked.json`） |
@@ -109,6 +112,25 @@
 密码) 的令牌，`HttpOnly`、`Path=/admin`、https 下 `Secure`、30 天）并 303 回 `/admin`；错 → 401 登录页带提示；同一 IP（`client_ip`）15 分钟内错 10 次 → 429 |
 | `GET /admin/logout` | 清 cookie，303 回 `/admin` |
 | `GET /admin/api` | 后台轮询的 JSON：`summary`（房间数、人数、B 站房间数、今日转流字节）、`rooms`（每个房间的频道、片名、片源、播放状态、进度、观众名单带房主/控制权/在线标记、房主、建房时间）、`requests`（「想看但没有」原始记录，带规范化 `key`，页面按它合并）、`stats`（`sysstats.sample()`，最多每 2 秒采一次）、`geo`（地区限制状态）、`blocked`（被拦 IP）。令牌放 cookie 或 `X-Admin-Token` 头；没登录 401。里面没有房主密钥、`viewer_id`、后台密钥 |
+
+### App 接口
+
+iOS App 调 `server/watch_api.py`，和网页共用 `watch_server` 的 aiohttp 应用和 GeoIP 拦截（被拦的请求返回 403 `blocked`）。返回都是 JSON，出错统一 `{"error": 英文代码, "message": 中文}`。除了兑换、查房间和 AASA，都要 `Authorization: Bearer <令牌>`，否则 401 `unauthorized`。
+
+| 路由 | 说明 |
+|---|---|
+| `POST /api/auth/redeem` | `{"code"}` 换 `{"token", "name"}`；码不对 400 `invalid_code`；同一 IP 失败 10 次锁 15 分钟（429） |
+| `GET /api/me` | `{"name"}` |
+| `GET /api/search?q=` | `{"token", "channels", "shows"}`：`channels` 是台名候选，`shows` 是影视结果（带 `seen` 上次看到哪）。这里的 `token` 是搜索会话，给 `POST /api/rooms` 用，不是登录令牌 |
+| `POST /api/rooms` | `{"search", "kind": "vod"\|"tv", "index"}` → 201 `{"room_id", "title", "public_url", "host_url"}` |
+| `GET /api/rooms/{room_id}` | 不要令牌：`{"room_id", "title", "source"}`，不含成员和房主密钥 |
+| `POST /api/requests` | `{"query", "kind": "miss"\|"want"}`：记「没有我想看的」，和 Discord 共用每日限额 |
+| `GET /.well-known/apple-app-site-association` | Universal Links；`WATCH_APPLE_APP_ID` 没设时 404 |
+| `POST /admin/api/app-users` | 管理后台（要登录 cookie）：`{name, discord_user_id?, channel_id?}` 新建 App 用户并返回邀请码；两个 ID 要么都填、要么都不填（不关联 Discord），只填一个返回 400 |
+| `POST /admin/api/app-users/{id}/invite` | 重新发邀请码（旧的失效） |
+| `POST /admin/api/app-users/{id}/revoke` | 作废用户（令牌和邀请码一起失效） |
+
+App 房间（`Room.app_user` 非空）的房主密钥可以反复用来找回房主；Discord 房间仍是一次性。网页播放器的 Media Session 让 iPhone 锁屏显示片名并按房间权限控制播放 / 暂停。令牌、邀请码、房主链接都不写日志。
 
 地区限制（`WATCH_ALLOWED_COUNTRIES` 非空时）：`/r/` 照常打开；`/ws/` 连上后先按 `client_ip` 查国家，不放行就只发 `blocked` 然后关闭，不进房；`/bili/`、`/vod/`、`/tv/` 对不放行的 IP 返回 403。每次拦截都记进 `BlockLog`。
 
