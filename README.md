@@ -323,7 +323,7 @@ journalctl -u mrmeeseeks -f      # 查看日志
 | `ANTHROPIC_API_KEY` | 否 | 空 | 留空则只识别截图，不给建议 |
 | `CLAUDE_MODEL` | 否 | `claude-sonnet-5` | 给建议用的模型；想更快可换成 `claude-haiku-4-5-20251001`。可用模型见[模型列表](https://platform.claude.com/docs/en/models/overview) |
 | `ADVISE_EFFORT` | 否 | `low` | 给建议时的思考强度（`low`/`medium`/`high`），越高越慢 |
-| `STATE_DIR` | 否 | `state/` | 标注的模板、待标注队列、许愿次数（`wishes.json`）、赛区频道绑定（`regions.json`）、直播源（`live_sources.json`）、赛事竞猜（`predictions.db`）、公告的各语言版本（`announcements/`）、一起看的进度（`watch_progress.json`）、还开着的房间（`watch_rooms.json`，部署重启后接回来）、「没有我想看的」记录（`watch_requests.json`）、被拦 IP（`watch_blocked.json`）和后台密钥（`watch_admin_key`）存放位置；Docker 部署时是挂载的 `/state` |
+| `STATE_DIR` | 否 | `state/` | 标注的模板、待标注队列、许愿次数（`wishes.json`）、赛区频道绑定（`regions.json`）、直播源（`live_sources.json`）、赛事竞猜（`predictions.db`）、公告的各语言版本（`announcements/`）、一起看的进度（`watch_progress.json`）、还开着的房间（`watch_rooms.json`，部署重启后接回来）、「没有我想看的」记录（`watch_requests.json`）、被拦 IP（`watch_blocked.json`）、App 用户和令牌摘要（`watch_app_users.json`）和后台密钥（`watch_admin_key`）存放位置；Docker 部署时是挂载的 `/state` |
 | `WS_HOST` | 否 | `0.0.0.0` | WebSocket 监听地址；用反向代理时改为 `127.0.0.1` |
 | `WS_PORT` | 否 | `8765` | WebSocket 端口 |
 | `MIN_SNAPSHOT_INTERVAL` | 否 | `5` | 同一客户端两次分析的最短间隔（秒） |
@@ -342,6 +342,7 @@ journalctl -u mrmeeseeks -f      # 查看日志
 | `WATCH_ALLOWED_COUNTRIES` | 否 | `AU,NZ` | 一起看只对这些国家/地区的 IP 开放（两位国家码，逗号分隔）。不写这一行就是澳大利亚、新西兰；写成空字符串（`WATCH_ALLOWED_COUNTRIES=`）则不限制。见下方「地区限制」 |
 | `WATCH_TV_LISTS` | 否 | 见说明 | 电视直播用的公开 IPTV 列表（m3u 地址），逗号分隔，靠前的优先。不设置时用默认的三个：`https://raw.githubusercontent.com/Guovin/iptv-api/gd/output/ipv4/result.m3u`、`https://raw.githubusercontent.com/iptv-org/iptv/master/streams/cn.m3u`、`https://raw.githubusercontent.com/suxuang/myIPTV/main/ipv4.m3u`；设成空字符串则关闭电视直播（`一起看 <名字>` 只搜影视）。见下方「电视直播」 |
 | `WATCH_MAX_TV_ROOMS` | 否 | `2` | 同时存在的电视直播房间上限（服务器转发，占出口带宽） |
+| `WATCH_APPLE_APP_ID` | 否 | 空 | 一起看 iOS App 的 Universal Links：Apple Team ID 加 Bundle ID，如 `ABCDE12345.au.com.pigdogie.watch`。设了之后 `/.well-known/apple-app-site-association` 才返回 JSON；留空返回 404，App 的接口不受影响。见下方「iOS App」 |
 | `HERO_DATA_PATH` | 否 | `server/herodata/heroes.json` | 英雄数据缓存文件。Docker 部署时位于 `herodata` 卷 |
 | `HERO_REFRESH_HOURS` | 否 | `24` | 每隔多少小时刷新英雄数据（Overwatch Wiki）和对位数据（counterwatch.gg）；对位数据缓存在同一目录的 `matchups.json` |
 | `QA_REPORT_CHANNEL_ID` | 否 | 空 | 私信汇报频道的 ID：私信里的英雄问答（谁问的、问题、回答或没答的原因）和其他指令发到这个频道，bot 要有发消息权限；留空不汇报。不管设不设，所有英雄问答（私信和频道里 @ 的）都会记进 `STATE_DIR/qa_log.jsonl`（一行一条 JSON：时间、私信/频道、用户、问题、结果、回答；超过 20 MB 改名成 `.1`），日后排查用 |
@@ -473,6 +474,23 @@ python client\client.py --help
 
 要换密钥或密码就改 `.env` 里的 `WATCH_ADMIN_KEY` / `WATCH_ADMIN_PASSWORD` 后重启，所有已登录的浏览器都会被登出。
 
+#### iOS App
+
+除了 Discord，一起看还有一个自用的 iOS App（TestFlight 内部测试，不上 App Store）。App 和 Discord 共用同一套搜索、开房逻辑（`server/watch_service.py`），App 通过 `/api/*` 访问同一个服务器。
+
+- **邀请码**：在管理后台「App 用户」一栏填名字、Discord 用户 ID 和频道 ID（续看进度记在这个频道里），点「新建并生成邀请码」。邀请码 8 位、7 天内有效、只能用一次，只在生成时显示一次；「重新邀请」会让旧邀请码失效，「作废」会让令牌和邀请码一起失效。用户在 App 里输入邀请码换到令牌，之后请求都带 `Authorization: Bearer <令牌>`。每人只有一个有效令牌，重新兑换会让旧令牌失效。服务器只存令牌和邀请码的 SHA-256 摘要（`STATE_DIR/watch_app_users.json`），不存明文，也不写日志。同一 IP 兑换失败 10 次后锁 15 分钟。
+- **接口**（出错统一 `{"error": 英文代码, "message": 中文提示}`；被地区限制拦住的返回 403 `blocked`）：
+  - `POST /api/auth/redeem`：邀请码换令牌
+  - `GET /api/me`：当前用户
+  - `GET /api/search?q=`：按片名 / 台名搜索
+  - `POST /api/rooms`：按搜索结果开房，返回房间公开链接和房主链接
+  - `GET /api/rooms/{room_id}`：房间标题和片源（不需要令牌，不返回成员和房主密钥）
+  - `POST /api/requests`：「没有我想看的」/「我正在寻找这一部影视资源」，每日限额和 Discord 共用
+  - `GET /.well-known/apple-app-site-association`：Universal Links 用，需要设置 `WATCH_APPLE_APP_ID`
+- **房主找回**：App 开的房间，创建者可以反复用房主链接里的密钥找回房主身份（App 重装、换设备、断线都不会丢房主）；Discord 开的房间仍然是房主链接只能用一次。
+- **锁屏控制**：网页播放器接了 Media Session，iPhone 锁屏和控制中心显示片名，播放 / 暂停按房间权限生效（没有控制权就是无操作），锁屏上不提供快进快退。
+- **Universal Links**：在服务器 `.env` 设 `WATCH_APPLE_APP_ID` 后，`https://watch.pigdogie.com.au/.well-known/apple-app-site-association` 返回 JSON，装了 App 的 iPhone 打开 `/r/<房间号>` 链接会直接进 App。Caddy 对 `watch.pigdogie.com.au` 整站反代，`/.well-known/` 不需要额外配置。
+
 **部署步骤**（先把 `compose.yml` 里的端口和下面的 Caddy 配置备好）：
 
 1. 在域名后台加一条 A 记录，如 `watch.pigdogie.com.au` 指向服务器 IP。
@@ -593,6 +611,9 @@ python tests/test_watch_lab_ops.py     # 一起看：同样的实验室跑操作
 python tests/test_watch_lab_tv.py      # 一起看：电视直播——两路 ffmpeg 实时假直播源经中继播放、暂停 / 继续回到直播边缘、房主换源、上游断流自动换源
 python tests/test_watch_lab_background.py # 一起看：模拟观众 / 房主的页面切到后台（hidden、定时器每分钟一次）时的同步
 python tests/test_watch_lab_pip.py     # 一起看：小窗按钮——Chrome 标准画中画进出、小窗里跟房主暂停 / 拖动、iOS webkit 接口（模拟）、不支持时不显示
+python tests/test_app_users.py      # App 用户：邀请码、令牌摘要、兑换、作废、坏文件
+python tests/test_watch_service.py  # 一起看服务层：搜索、台名匹配、开房、「没有我想看的」（Discord 和 App 共用）
+python tests/test_watch_api.py      # App 的 /api/*：令牌、兑换限流、搜索、开房、房间信息、AASA、管理后台的 App 用户接口
 python tests/test_geoip.py         # 一起看：地区限制（RIR 分配表解析、IP 查国家、X-Forwarded-For、被拦记录）
 python tests/test_sysstats.py      # 管理后台：服务器资源采样（/proc、cgroup）
 python tests/test_watch_server.py  # 一起看：HTTP 路由、WebSocket 协议、B 站转流
