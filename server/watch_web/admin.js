@@ -248,8 +248,8 @@
     const rows = (d.app_users || []).map((u) => {
       const tr = el("tr");
       tr.appendChild(el("td", null, u.name));
-      tr.appendChild(el("td", "nowrap", u.discord_user_id));
-      tr.appendChild(el("td", "nowrap", channelText({ id: u.channel_id, name: null })));
+      tr.appendChild(el("td", "nowrap", u.discord_user_id || "未关联"));
+      tr.appendChild(el("td", "nowrap", u.channel_id ? channelText({ id: u.channel_id, name: null }) : "未关联"));
       tr.appendChild(el("td", "nowrap", fmtDate(u.created_at)));
       const state = el("td", "nowrap");
       state.appendChild(el("span", "tag" + (u.revoked ? " revoked" : ""), u.revoked ? "已作废" : "有效"));

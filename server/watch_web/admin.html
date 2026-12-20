@@ -108,9 +108,10 @@
     <h2>App 用户 <span id="appusers-sub" class="sub">邀请码 7 天内有效、只能用一次；重新邀请会让旧邀请码失效</span></h2>
     <form id="appform" class="appform" autocomplete="off">
       <input id="app-name" placeholder="名字" maxlength="40" required>
-      <input id="app-discord" class="id" placeholder="Discord 用户 ID" inputmode="numeric" pattern="[0-9]+" required>
-      <input id="app-channel" class="id" placeholder="频道 ID（续看进度记在这里）" inputmode="numeric" pattern="[0-9]+" required>
+      <input id="app-discord" class="id" placeholder="Discord 用户 ID（可选）" inputmode="numeric" pattern="[0-9]+">
+      <input id="app-channel" class="id" placeholder="频道 ID（可选，续看进度记在这里）" inputmode="numeric" pattern="[0-9]+">
       <button type="submit" class="perm-btn">新建并生成邀请码</button>
+      <span class="sub">两个 ID 要么都填，要么都不填；不填就不关联 Discord</span>
     </form>
     <div id="invite" class="invite" hidden></div>
     <div class="tablewrap">

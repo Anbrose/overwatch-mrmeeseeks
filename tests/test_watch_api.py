@@ -89,6 +89,16 @@ class Env:
                                          "channel_id": str(CHANNEL_ID)})
         return r.status, await r.json()
 
+    async def new_unlinked(self, name="小红"):
+        r = await self.client.post("/admin/api/app-users", headers=self.admin, json={"name": name})
+        return r.status, await r.json()
+
+    async def login_unlinked(self, name="小红"):
+        _, d = await self.new_unlinked(name)
+        r = await self.client.post("/api/auth/redeem", json={"code": d["invite_code"]})
+        token = (await r.json())["token"]
+        return d["user"]["id"], {"Authorization": f"Bearer {token}"}
+
     async def login(self, name="小明"):
         _, d = await self.new_user(name)
         r = await self.client.post("/api/auth/redeem", json={"code": d["invite_code"]})
@@ -193,6 +203,77 @@ async def test_api_redeem_and_me():
         r = await env.client.post("/admin/api/app-users", headers=env.admin,
                                   json={"name": "数字", "discord_user_id": 5, "channel_id": 6})
         check("新建用户 ID 给整数也行", r.status == 200 and (await r.json())["user"]["discord_user_id"] == "5")
+    finally:
+        await env.client.close()
+
+
+async def test_api_unlinked_user_flow():
+    env = await make()
+    try:
+        st, d = await env.new_unlinked()
+        check("未关联：新建 200，两个 ID 都是 null", st == 200 and d["user"]["discord_user_id"] is None
+              and d["user"]["channel_id"] is None)
+        r = await env.client.post("/admin/api/app-users", headers=env.admin,
+                                  json={"name": "空", "discord_user_id": None, "channel_id": ""})
+        check("两个 ID 给 null / 空串也算未关联", r.status == 200 and (await r.json())["user"]["channel_id"] is None)
+        snap = env.server.admin_snapshot()
+        check("管理后台列表里未关联为 null", any(u["discord_user_id"] is None and u["channel_id"] is None
+                                              for u in snap["app_users"]))
+        for body in ({"name": "x", "discord_user_id": "1"}, {"name": "x", "channel_id": "2"},
+                     {"name": "x", "discord_user_id": "1", "channel_id": ""},
+                     {"name": "x", "discord_user_id": "", "channel_id": "2"},
+                     {"name": "x", "discord_user_id": "abc"}):
+            r = await env.client.post("/admin/api/app-users", headers=env.admin, json=body)
+            check(f"只填一个 ID {body!r}：400", r.status == 400)
+
+        uid, auth = await env.login_unlinked()
+        r = await env.client.get("/api/search", params={"q": "绝命毒师"}, headers=auth)
+        s = await r.json()
+        check("未关联用户能搜索", r.status == 200 and len(s["shows"]) == 1)
+        r = await env.client.post("/api/rooms", json={"search": s["token"], "kind": "vod", "index": 0}, headers=auth)
+        c = await r.json()
+        room = env.rooms.get(c.get("room_id"))
+        check("未关联用户开 vod 房成功：app_user 是他、channel_id 为 0", r.status == 201 and room.app_user == uid
+              and room.channel_id == 0 and room.creator_id == 0 and room.creator_name == "小红")
+        check("房间信息里频道 0 不报错", env.server._room_info(room, env.rooms.clock())["channel"]["id"] == "0")
+        key = room.owner_key
+        a = env.rooms.connect(room.room_id, None, key)
+        other = env.rooms.connect(room.room_id, None, None)
+        env.rooms.disconnect(room.room_id, a.viewer_id)
+        env.rooms.clock = lambda t=env.rooms.clock() + 10_000: t
+        room.now = env.rooms.clock
+        env.rooms.tick()
+        check("断线超过宽限后房主转给别人", room.host_id == other.viewer_id)
+        back = env.rooms.connect(room.room_id, a.viewer_id, key)
+        check("未关联用户的房主链接能找回房主", room.host_id == back.viewer_id)
+    finally:
+        await env.client.close()
+
+
+async def test_api_unlinked_progress_and_requests_separate():
+    reqs = RequestStore(None, limit=1)
+    env = await make(reqs=reqs)
+    try:
+        uid, auth = await env.login_unlinked()
+        _, lauth = await env.login("小明")
+        p = Progress("绝命毒师 第一季", 1, 300.0, 1000.0)
+        env.progress.record(CHANNEL_ID, "k1", p)
+        r = await env.client.get("/api/search", params={"q": "x"}, headers=auth)
+        check("未关联：别人（关联频道）的进度看不到", (await r.json())["shows"][0]["seen"] is None)
+        env.progress.record(f"app:{uid}", "k1", Progress("绝命毒师 第一季", 0, 100.0, 1.0))
+        r = await env.client.get("/api/search", params={"q": "x"}, headers=auth)
+        check("未关联：seen 来自 app:<id> 的进度", (await r.json())["shows"][0]["seen"] == "上次看到第 1 集")
+        r = await env.client.get("/api/search", params={"q": "x"}, headers=lauth)
+        check("关联用户 seen 仍按频道", (await r.json())["shows"][0]["seen"] == seen_text(p))
+
+        reqs.add("老友记", KIND_NOT_LISTED, DISCORD_ID, "小明", CHANNEL_ID)
+        r = await env.client.post("/api/requests", json={"query": "绝命毒师", "kind": "miss"}, headers=auth)
+        d = await r.json()
+        rec = reqs.all()[-1]
+        check("未关联求片不受同名 Discord 用户次数影响", d["status"] == "ok" and rec.user_id == f"app:{uid}"
+              and rec.channel_id == 0)
+        r = await env.client.post("/api/requests", json={"query": "别的", "kind": "miss"}, headers=auth)
+        check("未关联用户自己也有每日上限", (await r.json())["status"] == "limit")
     finally:
         await env.client.close()
 
@@ -421,6 +502,8 @@ async def test_aasa():
 async def main():
     await test_api_requires_token()
     await test_api_redeem_and_me()
+    await test_api_unlinked_user_flow()
+    await test_api_unlinked_progress_and_requests_separate()
     await test_api_redeem_rate_limit()
     await test_api_redeem_success_clears_failures()
     await test_api_search_and_create_vod()

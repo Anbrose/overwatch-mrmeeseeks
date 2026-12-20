@@ -139,6 +139,12 @@ class Room:
     created_at: float = 0.0               # 建房时间（clock），管理后台显示「开了多久」
     now: Callable[[], float] = field(default=time.time, repr=False)
 
+    def progress_scope(self) -> int | str:
+        """续看进度记在哪：没关联 Discord 的 App 房间（channel_id 为 0）按 App 用户，其余按频道。"""
+        if self.app_user and self.channel_id == 0:
+            return f"app:{self.app_user}"
+        return self.channel_id
+
     def present(self) -> list[Member]:
         """在房间里的人：有连接，或断线还在宽限期内；按进房顺序。"""
         now = self.now()

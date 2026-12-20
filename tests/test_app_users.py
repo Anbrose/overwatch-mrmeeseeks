@@ -2,6 +2,7 @@
 
 运行：python tests/test_app_users.py
 """
+import json
 import os
 import sys
 import tempfile
@@ -41,6 +42,30 @@ def test_create_and_redeem():
     check("dashed code ok", s.redeem(c2[:4] + "-" + c2[4:]) is not None)
     check("unknown token", s.verify("nope") is None)
     check("ids unique", user.id != u2.id)
+
+
+def test_unlinked_user():
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "u.json"
+        s = au.AppUserStore(path, clock=Clock())
+        user, code = s.create("小红", None, None)
+        check("unlinked: create ok, linked False, ids None", user.linked is False
+              and user.discord_user_id is None and user.channel_id is None)
+        check("unlinked: can redeem", s.redeem(code) is not None)
+        again = au.AppUserStore(path, clock=Clock()).all()
+        check("unlinked: saved as null and read back as None", len(again) == 1 and again[0].discord_user_id is None
+              and again[0].channel_id is None and again[0].linked is False)
+        raw = json.loads(path.read_text(encoding="utf-8"))["users"][0]
+        check("unlinked: null on disk", raw["discord_user_id"] is None and raw["channel_id"] is None)
+        linked, _ = s.create("a", 1, 2)
+        check("linked property", linked.linked is True)
+        for args in (("x", 1, None), ("x", None, 1)):
+            try:
+                s.create(*args)
+                ok = False
+            except ValueError:
+                ok = True
+            check(f"half-linked {args!r} raises ValueError", ok)
 
 
 def test_code_one_time():
@@ -154,6 +179,7 @@ def test_unreadable_file_not_overwritten():
 
 if __name__ == "__main__":
     test_create_and_redeem()
+    test_unlinked_user()
     test_code_one_time()
     test_code_expires()
     test_reinvite_replaces_token()

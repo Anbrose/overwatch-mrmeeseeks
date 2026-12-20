@@ -46,6 +46,13 @@ class Creator:
     name: str
     app_user: str | None = None
 
+    @property
+    def progress_scope(self) -> int | str:
+        """没关联 Discord 的 App 用户（channel_id 为 0）按用户记进度，其余按频道。"""
+        if self.app_user and self.channel_id == 0:
+            return f"app:{self.app_user}"
+        return self.channel_id
+
 
 @dataclass
 class SearchResult:
@@ -53,7 +60,7 @@ class SearchResult:
     query: str
     channels: list[Channel]
     shows: list[Show]
-    seen: dict[str, Progress] = field(default_factory=dict)     # show.key -> 这个频道上次看到哪
+    seen: dict[str, Progress] = field(default_factory=dict)     # show.key -> 这个频道（或没关联的 App 用户）上次看到哪
     at: float = 0.0
 
 
@@ -78,7 +85,7 @@ class WatchService:
             return None
         return self.tv_table.match(query)
 
-    async def search(self, query: str, channel_id: int, channels: Sequence[Channel] = ()) -> SearchResult:
+    async def search(self, query: str, scope: int | str, channels: Sequence[Channel] = ()) -> SearchResult:
         """搜影视；channels 是已经按台名找到的台，一起放进结果。资源站查不了但有台时只给台。"""
         channels = list(channels)
         if not self.search_enabled and not channels:
@@ -95,7 +102,7 @@ class WatchService:
         seen: dict[str, Progress] = {}
         if self.progress is not None:
             for s in shows:
-                p = self.progress.get(channel_id, s.key)
+                p = self.progress.get(scope, s.key)
                 if p is not None:
                     seen[s.key] = p
         now = self.clock()
@@ -118,7 +125,7 @@ class WatchService:
     # ---------------- 开房间 ----------------
     async def create_vod(self, show: Show, creator: Creator) -> Room:
         """从第 1 集开始；这个频道看过的话带上续看快照。"""
-        resume = self.progress.get(creator.channel_id, show.key) if self.progress is not None else None
+        resume = self.progress.get(creator.progress_scope, show.key) if self.progress is not None else None
         try:
             video, playlist = await self.server.prepare_vod(show, 0, show.start_line(), resume=resume)
             room = self.rooms.create(creator.channel_id, creator.user_id, creator.name, video,
@@ -161,7 +168,7 @@ class WatchService:
             raise ServiceError("rooms_full", rooms_full_text(e.limit), 409) from e
 
     # ---------------- 求片 ----------------
-    def add_request(self, query: str, kind: str, user_id: int, user_name: str, channel_id: int) -> AddResult:
+    def add_request(self, query: str, kind: str, user_id: int | str, user_name: str, channel_id: int) -> AddResult:
         if self.requests is None:
             raise ServiceError("requests_off", REQUESTS_OFF, 503)
         try:

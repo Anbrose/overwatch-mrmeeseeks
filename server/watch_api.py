@@ -173,7 +173,7 @@ class WatchAPI:
             if match.exact is not None:
                 channels.append(match.exact)
             channels += [c for c in match.partial if match.exact is None or c.key != match.exact.key]
-        result = await self.service.search(q, user.channel_id, channels)
+        result = await self.service.search(q, user.channel_id if user.linked else f"app:{user.id}", channels)
         return _json({
             "token": result.token,
             "channels": [{"index": i, "name": c.name} for i, c in enumerate(result.channels)],
@@ -194,7 +194,10 @@ class WatchAPI:
         items = result.shows if kind == "vod" else result.channels
         if not 0 <= index < len(items):
             return _bad_request()
-        creator = Creator(user.channel_id, user.discord_user_id, user.name, user.id)
+        if user.linked:
+            creator = Creator(user.channel_id, user.discord_user_id, user.name, user.id)
+        else:
+            creator = Creator(0, 0, user.name, user.id)
         if kind == "vod":
             room = await self.service.create_vod(items[index], creator)
         else:
@@ -218,7 +221,8 @@ class WatchAPI:
         query, kind = body.get("query"), body.get("kind")
         if not isinstance(query, str) or not isinstance(kind, str) or kind not in REQUEST_KIND:
             return _bad_request()
-        res = self.service.add_request(query, REQUEST_KIND[kind], user.discord_user_id, user.name, user.channel_id)
+        who, where = (user.discord_user_id, user.channel_id) if user.linked else (f"app:{user.id}", 0)
+        res = self.service.add_request(query, REQUEST_KIND[kind], who, user.name, where)
         limit = self.service.requests.limit
         if res.status == "ok":
             message = recorded_text(clean_query(query), res.remaining, limit)

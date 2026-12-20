@@ -147,6 +147,19 @@ def test_search_seen_uses_channel():
     check("频道 6 没有", r6.seen == {})
 
 
+def test_search_seen_app_scope_and_creator():
+    prog = ProgressStore(None)
+    p = Progress("绝命毒师 第一季", 1, 300.0, 1.0)
+    prog.record("app:u1", "k1", p)
+    svc, rooms, server, _ = make(progress=prog)
+    r = asyncio.run(svc.search("绝命毒师", "app:u1"))
+    check("search by app scope sees app progress", r.seen == {"k1": p})
+    check("Creator.progress_scope rules", wsvc.Creator(0, 0, "n", "u1").progress_scope == "app:u1"
+          and wsvc.Creator(5, 1, "n", "u1").progress_scope == 5 and wsvc.Creator(5, 1, "n").progress_scope == 5)
+    room = asyncio.run(svc.create_vod(r.shows[0], wsvc.Creator(0, 0, "n", "u1")))
+    check("create_vod resume uses app scope", server.prepared[-1][2] == p and room.app_user == "u1")
+
+
 def test_search_errors():
     svc, *_ = make(vod=False)
     e = err(lambda: svc.search("绝命毒师", 5))
@@ -243,6 +256,7 @@ def test_add_request():
 if __name__ == "__main__":
     test_search_caches_and_expires()
     test_search_seen_uses_channel()
+    test_search_seen_app_scope_and_creator()
     test_search_errors()
     test_match_tv()
     test_create_vod_app_room()

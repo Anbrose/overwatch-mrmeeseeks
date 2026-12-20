@@ -15,7 +15,7 @@
                                                错 → 登录页带提示（401）；同一 IP 错太多次 429
 - GET /admin/logout                            清 cookie
 - GET /admin/api                               后台页面轮询的 JSON（令牌放 cookie 或 X-Admin-Token 头），没登录 401
-- POST /admin/api/app-users {name, discord_user_id, channel_id}   新建 App 用户 → {user, invite_code}
+- POST /admin/api/app-users {name, discord_user_id?, channel_id?}   新建 App 用户（两个 ID 要么都填要么都不填） → {user, invite_code}
 - POST /admin/api/app-users/{id}/invite        重新发邀请码 → {invite_code}；没有这个用户或已作废 404
 - POST /admin/api/app-users/{id}/revoke        作废（令牌和邀请码一起失效）；没有这个用户 404
                                                （这三个和 /admin/api 一样要登录；没配 app_users 时 404）
@@ -566,8 +566,9 @@ class WatchServer:
     @staticmethod
     def _app_user_info(u: AppUser) -> dict:
         # Discord 的 ID 超过 JS 能精确表示的整数范围，按字符串给
-        return {"id": u.id, "name": u.name, "discord_user_id": str(u.discord_user_id),
-                "channel_id": str(u.channel_id), "created_at": u.created_at, "revoked": u.revoked}
+        return {"id": u.id, "name": u.name,
+                "discord_user_id": str(u.discord_user_id) if u.discord_user_id is not None else None,
+                "channel_id": str(u.channel_id) if u.channel_id is not None else None, "created_at": u.created_at, "revoked": u.revoked}
 
     @staticmethod
     def _snowflake(v) -> int | None:
@@ -590,9 +591,12 @@ class WatchServer:
             raise web.HTTPBadRequest(text="请求不对")
         name = body.get("name")
         name = name.strip() if isinstance(name, str) else ""
-        discord_id, channel_id = self._snowflake(body.get("discord_user_id")), self._snowflake(body.get("channel_id"))
-        if not name or len(name) > APP_USER_NAME_MAX or discord_id is None or channel_id is None:
-            raise web.HTTPBadRequest(text="名字、Discord 用户 ID、频道 ID 都要填（ID 是数字）")
+        raw_ids = [body.get("discord_user_id"), body.get("channel_id")]
+        blank = [v is None or (isinstance(v, str) and not v.strip()) for v in raw_ids]
+        discord_id, channel_id = (None, None) if all(blank) else (self._snowflake(v) for v in raw_ids)
+        if (not name or len(name) > APP_USER_NAME_MAX or any(blank) != all(blank)
+                or (not all(blank) and (discord_id is None or channel_id is None))):
+            raise web.HTTPBadRequest(text="名字要填；Discord 用户 ID 和频道 ID 要么都填（数字），要么都不填")
         user, code = users.create(name, discord_id, channel_id)
         log.info("watch admin created app user %s (%s)", user.id, user.name)
         return web.json_response({"user": self._app_user_info(user), "invite_code": code}, headers={"Cache-Control": "no-store"},

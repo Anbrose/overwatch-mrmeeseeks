@@ -1,7 +1,7 @@
 """一起看 iOS App 的用户与令牌：管理员（Discord）发邀请码，App 用邀请码换令牌。
 
 令牌和邀请码只存 SHA-256 十六进制摘要，不存明文，也不写日志。每人只有一个有效令牌：重新兑换会让旧令牌失效。
-存储：{"users": [{id, name, discord_user_id, channel_id, created_at, revoked, token_hash, invite_hash, invite_expires}]}
+存储：{"users": [{id, name, discord_user_id, channel_id（没关联 Discord 时两个都是 null）, created_at, revoked, token_hash, invite_hash, invite_expires}]}
 """
 from __future__ import annotations
 
@@ -28,10 +28,14 @@ INVITE_TTL = 7 * 86400
 class AppUser:
     id: str
     name: str
-    discord_user_id: int
-    channel_id: int
+    discord_user_id: int | None     # 没关联 Discord 时 discord_user_id 和 channel_id 都是 None
+    channel_id: int | None
     created_at: float
     revoked: bool = False
+
+    @property
+    def linked(self) -> bool:
+        return self.discord_user_id is not None
 
 
 def _hash(value: str) -> str:
@@ -81,8 +85,12 @@ class AppUserStore:
         rows: dict[str, dict] = {}
         for i, r in enumerate(items):
             try:
-                user = AppUser(str(r["id"]), str(r.get("name", "")), int(r["discord_user_id"]),
-                               int(r["channel_id"]), float(r["created_at"]), bool(r.get("revoked", False)))
+                did, cid = r["discord_user_id"], r["channel_id"]
+                if (did is None) != (cid is None):
+                    raise ValueError("half-linked row")
+                user = AppUser(str(r["id"]), str(r.get("name", "")), None if did is None else int(did),
+                               None if cid is None else int(cid), float(r["created_at"]),
+                               bool(r.get("revoked", False)))
                 rows[user.id] = {"user": user, "token_hash": str(r.get("token_hash") or ""),
                                  "invite_hash": str(r.get("invite_hash") or ""),
                                  "invite_expires": float(r.get("invite_expires") or 0)}
@@ -121,7 +129,10 @@ class AppUserStore:
         return code
 
     # ---------------- 对外 ----------------
-    def create(self, name: str, discord_user_id: int, channel_id: int) -> tuple[AppUser, str]:
+    def create(self, name: str, discord_user_id: int | None, channel_id: int | None) -> tuple[AppUser, str]:
+        """Discord 用户 ID 和频道 ID 要么都给、要么都不给（不关联 Discord）。"""
+        if (discord_user_id is None) != (channel_id is None):
+            raise ValueError("discord_user_id and channel_id must be given together")
         uid = secrets.token_urlsafe(6)
         while uid in self._rows:
             uid = secrets.token_urlsafe(6)
