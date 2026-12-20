@@ -142,6 +142,16 @@ def test_persist():
         check("missing file tolerated", au.AppUserStore(Path(d) / "none.json").all() == [])
 
 
+def test_unreadable_file_not_overwritten():
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "users.json"
+        path.mkdir()                       # 读的时候是 OSError（不是内容坏了）
+        store = au.AppUserStore(path)
+        store.create("小明", 1, 2)
+        check("读不了的文件：不挪走", path.is_dir() and not any(p.name.startswith("users.json.bad-") for p in Path(d).iterdir()))
+        check("读不了的文件：之后也不写盘", path.is_dir())
+
+
 if __name__ == "__main__":
     test_create_and_redeem()
     test_code_one_time()
@@ -151,6 +161,7 @@ if __name__ == "__main__":
     test_revoked_token()
     test_revoked_invite_and_ttl_boundary()
     test_bad_row_and_bad_file()
+    test_unreadable_file_not_overwritten()
     test_persist()
     failed = [n for n, ok in results if not ok]
     print(f"\n{len(results) - len(failed)}/{len(results)} passed")

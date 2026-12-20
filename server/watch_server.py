@@ -871,7 +871,8 @@ class WatchServer:
                        "is_host": is_host, "can_control": can_control})
             conn.push(self._state_msg(room))
             conn.push(self._members_msg(room))
-            if prev_host is not None and prev_host != member.viewer_id and room.host_id == member.viewer_id:
+            if (room.app_user is not None and room.owner_viewer_id == member.viewer_id
+                    and prev_host is not None and prev_host != member.viewer_id and room.host_id == member.viewer_id):
                 back = {"type": "notice", "message": HOST_RETURNED}     # App 房间创建者用密钥找回房主
                 for c in self.conns.get(room_id, ()):
                     c.push(back)

@@ -50,6 +50,7 @@ class AppUserStore:
         self.clock = clock
         # id -> (user, token_hash, invite_hash, invite_expires)
         self._rows: dict[str, dict] = {}
+        self._frozen = False      # 启动时读文件出错：不写盘，免得覆盖掉还在的用户
         self._load()
 
     # ---------------- 存储 ----------------
@@ -62,6 +63,11 @@ class AppUserStore:
             if not isinstance(items, list):
                 raise TypeError("users is not a list")
         except FileNotFoundError:
+            return
+        except OSError:
+            # 读不了（权限、磁盘错误）不等于文件坏了：不挪走，也别让之后的保存把它覆盖掉
+            log.error("Could not read %s; app user changes will not be saved until restart", self.path)
+            self._frozen = True
             return
         except Exception:
             # 整个文件读不了：挪到一边留作取证，别让下一次保存把它覆盖掉
@@ -86,6 +92,9 @@ class AppUserStore:
 
     def _save(self) -> None:
         if self.path is None:
+            return
+        if self._frozen:
+            log.error("Not saving %s: it could not be read at startup", self.path)
             return
         folder = os.path.dirname(os.path.abspath(self.path))
         users = []
