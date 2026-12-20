@@ -80,6 +80,8 @@ from watch_progress import ProgressRecorder, ProgressStore
 from watch_requests import DAILY_LIMIT as REQUEST_DAILY_LIMIT, RequestStore
 from watch_rooms import RoomManager
 from watch_store import RoomStore
+from app_users import AppUserStore
+from watch_api import setup_api
 from watch_server import WatchServer, load_admin_key
 from watch_service import Creator, ServiceError, WatchService
 from watch_sources import QUALITY_QN, Sources, find_link
@@ -1236,12 +1238,14 @@ async def main() -> None:
             blocks = BlockLog(state_dir / "watch_blocked.json")
         else:
             log.info("Watch geo restriction disabled (WATCH_ALLOWED_COUNTRIES is empty)")
+        app_users = AppUserStore(state_dir / "watch_app_users.json")      # App 用户：管理后台发邀请码
         watch_server = WatchServer(watch_rooms, watch_sources, host=os.environ.get("WATCH_HOST", "").strip() or "0.0.0.0",
                                    port=int(os.environ.get("WATCH_PORT", "").strip() or "8080"),
                                    origin=watch_url, recorder=recorder, admin_key=admin_key, requests=watch_requests,
                                    stats=SystemStats(disk_path=state_dir), geo=geo, blocks=blocks,
                                    admin_password=os.environ.get("WATCH_ADMIN_PASSWORD", "").strip() or None,
-                                   room_store=RoomStore(state_dir / "watch_rooms.json", watch_rooms))
+                                   room_store=RoomStore(state_dir / "watch_rooms.json", watch_rooms),
+                                   app_users=app_users)
         # 部署会重启进程：把重启前的房间接回来，正在看的人连回来就能接着看
         watch_server.room_store.restore()
         watch_ui = WatchUI(watch_rooms, watch_url, CardStore(state_dir / "watch_cards.json"), requests=watch_requests)
@@ -1255,6 +1259,9 @@ async def main() -> None:
         # 搜索和开房：bot 和 App 的接口共用一个
         watch_service = WatchService(watch_rooms, watch_server, watch_sources, vod_search, tv_table, progress,
                                      watch_requests)
+        # App 的 /api/* 和 Universal Links 用的 AASA（WATCH_APPLE_APP_ID 例如 ABCDE12345.au.com.pigdogie.watch）
+        apple_app_id = os.environ.get("WATCH_APPLE_APP_ID", "").strip() or None
+        setup_api(watch_server.app, watch_service, app_users, watch_url, watch_server._geo_block, apple_app_id)
         log.info("Watch together enabled at %s (max quality %s); admin dashboard at %s/admin (WATCH_ADMIN_KEY %s, "
                  "WATCH_ADMIN_PASSWORD %s)", watch_url, quality, watch_url,
                  "set" if os.environ.get("WATCH_ADMIN_KEY", "").strip() else f"unset: generated key in {state_dir / 'watch_admin_key'}",

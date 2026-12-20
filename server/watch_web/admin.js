@@ -1,5 +1,6 @@
 // 一起看管理后台：每 POLL_MS 轮询 /admin/api，渲染房间、「想看但没有」的片和服务器资源。
 // 登录在 /admin 的登录页完成（密钥 + 密码），之后请求都靠 cookie；401 就刷新回到登录页。
+// 「App 用户」区块：新建 / 重新邀请 / 作废，新生成的邀请码只在页面上显示这一次（服务器只存哈希）。
 (function () {
   "use strict";
   const POLL_MS = 5000;
@@ -243,6 +244,90 @@
     $("blocked-empty").hidden = rows.length > 0;
   }
 
+  function renderAppUsers(d) {
+    const rows = (d.app_users || []).map((u) => {
+      const tr = el("tr");
+      tr.appendChild(el("td", null, u.name));
+      tr.appendChild(el("td", "nowrap", u.discord_user_id));
+      tr.appendChild(el("td", "nowrap", channelText({ id: u.channel_id, name: null })));
+      tr.appendChild(el("td", "nowrap", fmtDate(u.created_at)));
+      const state = el("td", "nowrap");
+      state.appendChild(el("span", "tag" + (u.revoked ? " revoked" : ""), u.revoked ? "已作废" : "有效"));
+      tr.appendChild(state);
+      const actions = el("td", "nowrap");
+      if (!u.revoked) {
+        const again = el("button", "perm-btn", "重新邀请");
+        again.type = "button";
+        again.addEventListener("click", () => appAction(u, "invite"));
+        const revoke = el("button", "perm-btn", "作废");
+        revoke.type = "button";
+        revoke.addEventListener("click", () => {
+          if (confirm(`作废「${u.name}」？App 里的登录会立即失效，之后不能再邀请。`)) appAction(u, "revoke");
+        });
+        actions.append(again, revoke);
+      }
+      tr.appendChild(actions);
+      return tr;
+    });
+    replace($("appusers"), rows);
+    $("appusers-empty").hidden = rows.length > 0;
+  }
+
+  function showInvite(name, code, error) {
+    const box = $("invite");
+    box.replaceChildren();
+    if (error) {
+      box.appendChild(el("span", "err", error));
+    } else {
+      box.appendChild(el("div", null, `「${name}」的邀请码（只显示这一次，发给对方在 App 里输入）：`));
+      box.appendChild(el("code", null, code));
+    }
+    box.hidden = false;
+  }
+
+  async function adminPost(path, body) {
+    const resp = await fetch(path, {
+      method: "POST", credentials: "same-origin", cache: "no-store",
+      headers: body ? { "Content-Type": "application/json" } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    if (resp.status === 401) {
+      location.reload();
+      return null;
+    }
+    if (!resp.ok) throw new Error((await resp.text()) || `HTTP ${resp.status}`);
+    return resp.json();
+  }
+
+  async function appAction(u, action) {
+    try {
+      const d = await adminPost(`/admin/api/app-users/${encodeURIComponent(u.id)}/${action}`);
+      if (!d) return;
+      if (action === "invite") showInvite(u.name, d.invite_code);
+      else $("invite").hidden = true;
+      poll();
+    } catch (e) {
+      showInvite(u.name, null, `操作失败：${e.message || e}`);
+    }
+  }
+
+  $("appform").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const name = $("app-name").value.trim();
+    try {
+      // ID 按字符串发：Discord 的 ID 超过 JS 能精确表示的整数
+      const d = await adminPost("/admin/api/app-users", {
+        name, discord_user_id: $("app-discord").value.trim(), channel_id: $("app-channel").value.trim(),
+      });
+      if (!d) return;
+      $("appform").reset();
+      showInvite(d.user.name, d.invite_code);
+      poll();
+    } catch (e) {
+      showInvite(name, null, `新建失败：${e.message || e}`);
+    }
+  });
+
   function render(d) {
     latest = d;
     renderSummary(d);
@@ -250,6 +335,7 @@
     renderRooms(d);
     renderBlocked(d);
     renderRequests(d);
+    renderAppUsers(d);
     $("status").textContent = `更新于 ${clock()}`;
     $("status").classList.remove("err");
   }

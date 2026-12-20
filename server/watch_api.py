@@ -1,0 +1,244 @@
+"""一起看 iOS App 的 HTTP 接口，挂在 WatchServer.app 上，调用 watch_service（和 Discord bot 同一个实例）。
+
+路由（返回都是 JSON；出错统一 {"error": 英文代码, "message": 可直接显示的中文}）：
+- POST /api/auth/redeem {"code"}             邀请码换令牌 → {"token", "name"}；码不对 400 invalid_code；
+                                              同一 IP 失败 REDEEM_MAX_FAILURES 次后锁 REDEEM_LOCK_SECONDS 秒（429）
+- GET  /api/me                                → {"name"}
+- GET  /api/search?q=                         → {"token", "channels": [{index, name}], "shows": [{index, title, year,
+                                              type_name, episode_count, pic, seen}]}；台名精确匹配也只放进 channels
+- POST /api/rooms {"search", "kind": "vod"|"tv", "index"}   → 201 {"room_id", "title", "public_url", "host_url"}
+- GET  /api/rooms/{room_id}                   不要令牌 → {"room_id", "title", "source"}；不返回成员和房主密钥
+- POST /api/requests {"query", "kind": "miss"|"want"}       → {"status", "remaining", "message"}
+- GET  /.well-known/apple-app-site-association   WATCH_APPLE_APP_ID 没设时 404
+
+除了 redeem、查房间和 AASA，都要 Authorization: Bearer <token>，否则 401 unauthorized。
+被 GeoIP 拦截的请求一律 403 blocked。令牌、邀请码、房主链接不写日志。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import time
+from typing import Callable
+
+from aiohttp import web
+
+from app_users import AppUser, AppUserStore
+from geoip import BLOCKED_MSG, client_ip
+from watch_progress import seen_text
+from watch_requests import (KIND_NO_RESULTS, KIND_NOT_LISTED, clean_query, duplicate_text, limit_text,
+                            recorded_text)
+from watch_server import normalize_code
+from watch_service import BAD_REQUEST, Creator, ServiceError, WatchService
+
+log = logging.getLogger("mrmeeseeks.watch_api")
+
+REDEEM_MAX_FAILURES = 10
+REDEEM_LOCK_SECONDS = 900
+MAX_CODE_LEN = 64
+INVALID_CODE = "邀请码不对或已过期"
+TOO_MANY_ATTEMPTS = "试错太多次，请 15 分钟后再试"
+UNAUTHORIZED = "登录已失效，请重新输入邀请码"
+ROOM_NOT_FOUND = "房间不存在或已结束"
+INTERNAL_ERROR = "出错了，请稍后再试"
+REQUEST_KIND = {"miss": KIND_NOT_LISTED, "want": KIND_NO_RESULTS}      # 同 watch_ui.REQUEST_KIND
+ROOM_KINDS = ("vod", "tv")
+NO_STORE = {"Cache-Control": "no-store"}
+
+
+def _json(data, status: int = 200) -> web.Response:
+    return web.json_response(data, status=status, headers=NO_STORE, dumps=lambda o: json.dumps(o, ensure_ascii=False))
+
+
+def _error(status: int, code: str, message: str) -> web.Response:
+    return _json({"error": code, "message": message}, status)
+
+
+def _bad_request() -> web.Response:
+    return _error(400, "bad_request", BAD_REQUEST)
+
+
+def _is_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+class WatchAPI:
+    def __init__(self, service: WatchService, users: AppUserStore, public_url: str,
+                 geo_block: Callable[[web.Request, str], dict | None], apple_app_id: str | None = None,
+                 clock: Callable[[], float] = time.time):
+        self.service, self.users = service, users
+        self.public_url = public_url.rstrip("/")
+        self.geo_block = geo_block
+        self.apple_app_id = apple_app_id or None
+        self.clock = clock
+        self._redeem_failures: dict[str, list[float]] = {}     # ip -> 最近失败时间
+
+    def register(self, app: web.Application) -> None:
+        r = app.router
+        r.add_post("/api/auth/redeem", self._guard(self._redeem))
+        r.add_get("/api/me", self._guard(self._me, auth=True))
+        r.add_get("/api/search", self._guard(self._search, auth=True))
+        r.add_post("/api/rooms", self._guard(self._create_room, auth=True))
+        r.add_get("/api/rooms/{room_id}", self._guard(self._room))
+        r.add_post("/api/requests", self._guard(self._request, auth=True))
+        r.add_get("/.well-known/apple-app-site-association", self._aasa)
+
+    # ---------------- 公共 ----------------
+    def _guard(self, handler, auth: bool = False):
+        """地区限制 → （需要时）令牌 → 调处理函数；ServiceError 按它的状态码返回，其它异常 500。"""
+        async def wrapped(request: web.Request) -> web.StreamResponse:
+            room_id = normalize_code(request.match_info.get("room_id", ""))
+            if self.geo_block(request, room_id) is not None:
+                return _error(403, "blocked", BLOCKED_MSG)
+            args = ()
+            if auth:
+                user = self._user(request)
+                if user is None:
+                    return _error(401, "unauthorized", UNAUTHORIZED)
+                args = (user,)
+            try:
+                return await handler(request, *args)
+            except ServiceError as e:
+                return _error(e.status, e.code, e.message)
+            except web.HTTPException:
+                raise
+            except Exception:
+                log.exception("watch api %s %s failed", request.method, request.path)
+                return _error(500, "internal", INTERNAL_ERROR)
+        return wrapped
+
+    def _user(self, request: web.Request) -> AppUser | None:
+        header = request.headers.get("Authorization", "")
+        scheme, _, token = header.partition(" ")
+        if scheme.lower() != "bearer" or not token.strip():
+            return None
+        try:
+            return self.users.verify(token.strip())
+        except UnicodeError:          # 头里有解不开的字节（surrogateescape 出来的单个代理字符）
+            return None
+
+    @staticmethod
+    async def _body(request: web.Request) -> dict | None:
+        try:
+            body = await request.json()
+        except (ValueError, UnicodeError):
+            return None
+        return body if isinstance(body, dict) else None
+
+    # ---------------- 邀请码 ----------------
+    def _redeem_locked(self, ip: str) -> bool:
+        now = self.clock()
+        fails = [t for t in self._redeem_failures.get(ip, ()) if now - t < REDEEM_LOCK_SECONDS]
+        if fails:
+            self._redeem_failures[ip] = fails
+        else:
+            self._redeem_failures.pop(ip, None)
+        return len(fails) >= REDEEM_MAX_FAILURES
+
+    async def _redeem(self, request: web.Request) -> web.StreamResponse:
+        ip = client_ip(request) or "?"
+        if self._redeem_locked(ip):
+            return _error(429, "too_many_attempts", TOO_MANY_ATTEMPTS)
+        body = await self._body(request)
+        code = body.get("code") if body is not None else None
+        if not isinstance(code, str):
+            return _bad_request()
+        got = None
+        if len(code) <= MAX_CODE_LEN:
+            try:
+                got = self.users.redeem(code)
+            except UnicodeError:      # 单个代理字符编码不了，按码不对算
+                got = None
+        if got is None:
+            self._redeem_failures.setdefault(ip, []).append(self.clock())
+            log.info("watch app invite redeem failed from %s", ip)
+            return _error(400, "invalid_code", INVALID_CODE)
+        self._redeem_failures.pop(ip, None)
+        user, token = got
+        log.info("watch app user %s (%s) redeemed an invite from %s", user.id, user.name, ip)
+        return _json({"token": token, "name": user.name})
+
+    async def _me(self, request: web.Request, user: AppUser) -> web.StreamResponse:
+        return _json({"name": user.name})
+
+    # ---------------- 搜索、开房 ----------------
+    async def _search(self, request: web.Request, user: AppUser) -> web.StreamResponse:
+        q = request.query.get("q", "")
+        channels = []
+        match = self.service.match_tv(q)
+        if match is not None:
+            if match.exact is not None:
+                channels.append(match.exact)
+            channels += [c for c in match.partial if match.exact is None or c.key != match.exact.key]
+        result = await self.service.search(q, user.channel_id, channels)
+        return _json({
+            "token": result.token,
+            "channels": [{"index": i, "name": c.name} for i, c in enumerate(result.channels)],
+            "shows": [{"index": i, "title": s.title, "year": s.year, "type_name": s.type_name,
+                       "episode_count": s.episode_count, "pic": s.pic,
+                       "seen": seen_text(result.seen[s.key]) if s.key in result.seen else None}
+                      for i, s in enumerate(result.shows)],
+        })
+
+    async def _create_room(self, request: web.Request, user: AppUser) -> web.StreamResponse:
+        body = await self._body(request)
+        if body is None:
+            return _bad_request()
+        token, kind, index = body.get("search"), body.get("kind"), body.get("index")
+        if not isinstance(token, str) or kind not in ROOM_KINDS or not _is_int(index):
+            return _bad_request()
+        result = self.service.get_search(token)
+        items = result.shows if kind == "vod" else result.channels
+        if not 0 <= index < len(items):
+            return _bad_request()
+        creator = Creator(user.channel_id, user.discord_user_id, user.name, user.id)
+        if kind == "vod":
+            room = await self.service.create_vod(items[index], creator)
+        else:
+            room = await self.service.create_tv(items[index], creator)
+        log.info("watch app user %s opened room %s (%s %r)", user.id, room.room_id, kind, room.video.title)
+        public_url = f"{self.public_url}/r/{room.room_id}"
+        return _json({"room_id": room.room_id, "title": room.video.title, "public_url": public_url,
+                      "host_url": f"{public_url}?k={room.owner_key}"}, 201)
+
+    async def _room(self, request: web.Request) -> web.StreamResponse:
+        room = self.service.rooms.get(normalize_code(request.match_info["room_id"]))
+        if room is None:
+            return _error(404, "not_found", ROOM_NOT_FOUND)
+        return _json({"room_id": room.room_id, "title": room.video.title, "source": room.video.source})
+
+    # ---------------- 求片 ----------------
+    async def _request(self, request: web.Request, user: AppUser) -> web.StreamResponse:
+        body = await self._body(request)
+        if body is None:
+            return _bad_request()
+        query, kind = body.get("query"), body.get("kind")
+        if not isinstance(query, str) or not isinstance(kind, str) or kind not in REQUEST_KIND:
+            return _bad_request()
+        res = self.service.add_request(query, REQUEST_KIND[kind], user.discord_user_id, user.name, user.channel_id)
+        limit = self.service.requests.limit
+        if res.status == "ok":
+            message = recorded_text(clean_query(query), res.remaining, limit)
+        elif res.status == "duplicate":
+            message = duplicate_text(clean_query(query))
+        else:
+            message = limit_text(limit)
+        return _json({"status": res.status, "remaining": res.remaining, "message": message})
+
+    # ---------------- Universal Links ----------------
+    async def _aasa(self, request: web.Request) -> web.StreamResponse:
+        if self.apple_app_id is None:
+            raise web.HTTPNotFound()
+        return web.json_response({
+            "applinks": {"details": [{"appIDs": [self.apple_app_id],
+                                      "components": [{"/": "/r/*"}, {"/": "/j"}]}]},
+            "activitycontinuation": {"apps": [self.apple_app_id]},
+        })
+
+
+def setup_api(app: web.Application, service: WatchService, users: AppUserStore, public_url: str,
+              geo_block: Callable[[web.Request, str], dict | None], apple_app_id: str | None) -> WatchAPI:
+    """在 app 上注册 /api/* 和 AASA 路由（要在服务器启动前调用）。"""
+    api = WatchAPI(service, users, public_url, geo_block, apple_app_id)
+    api.register(app)
+    return api

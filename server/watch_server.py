@@ -15,6 +15,10 @@
                                                错 → 登录页带提示（401）；同一 IP 错太多次 429
 - GET /admin/logout                            清 cookie
 - GET /admin/api                               后台页面轮询的 JSON（令牌放 cookie 或 X-Admin-Token 头），没登录 401
+- POST /admin/api/app-users {name, discord_user_id, channel_id}   新建 App 用户 → {user, invite_code}
+- POST /admin/api/app-users/{id}/invite        重新发邀请码 → {invite_code}；没有这个用户或已作废 404
+- POST /admin/api/app-users/{id}/revoke        作废（令牌和邀请码一起失效）；没有这个用户 404
+                                               （这三个和 /admin/api 一样要登录；没配 app_users 时 404）
 - GET /vod/{room_id}/{version}/key{n}          播放列表里第 n 把 AES 密钥，由本服务器向资源站取后中转
                                                （有些地区连不上资源站的密钥域名；见 vod_playlist）
 
@@ -66,6 +70,7 @@ from xml.sax.saxutils import escape, quoteattr
 import aiohttp
 from aiohttp import web
 
+from app_users import AppUser, AppUserStore
 import tv_net
 import tv_relay
 import tv_stream
@@ -101,6 +106,7 @@ STATIC_FILES = {
     "admin.js": "application/javascript",
 }
 ADMIN_COOKIE = "watch_admin"
+APP_USER_NAME_MAX = 40
 ADMIN_LOGIN_MAX_FAILURES = 10        # 同一 IP 连续输错这么多次就锁
 ADMIN_LOGIN_LOCK_SECONDS = 900       # 锁 15 分钟
 ADMIN_LOGIN_HTML = """<!doctype html>
@@ -258,14 +264,16 @@ class WatchServer:
                  requests: RequestStore | None = None, stats: SystemStats | None = None,
                  channel_name: Callable[[int], str | None] | None = None,
                  geo: GeoDB | None = None, blocks: BlockLog | None = None, admin_password: str | None = None,
-                 room_store=None):
+                 room_store=None, app_users: AppUserStore | None = None):
         """origin = WATCH_PUBLIC_URL（探测片段跨域用）；recorder 自己注册监听，这里只定时调 tick()。
         allow_http 仅供测试（连本地 http 假上游），生产不要传；vod_prepare_timeout 测试里调小。
         tv_session_factory / ip_allowed 仅供测试放行 127.0.0.1，生产用默认（只连公网地址）。
         admin_key 为空时没有管理后台（/admin 一律 404）；admin_password 配了就要密钥 + 密码一起输。
         requests、stats、channel_name 只给管理后台用。
         geo 为 None 时不限制地区；blocks 记被拦的 IP。
-        room_store（watch_store.RoomStore）：每个 tick 和关闭时存一次房间，重启后由 bot 恢复。"""
+        room_store（watch_store.RoomStore）：每个 tick 和关闭时存一次房间，重启后由 bot 恢复。
+        app_users（app_users.AppUserStore）：管理后台管 App 用户；/api/* 由 watch_api.setup_api 另外挂上。"""
+        self.app_users = app_users
         self.room_store = room_store
         self.geo = geo
         self.blocks = blocks
@@ -324,6 +332,9 @@ class WatchServer:
         self.app.router.add_post("/admin/login", self._admin_login)
         self.app.router.add_get("/admin/logout", self._admin_logout)
         self.app.router.add_get("/admin/api", self._admin_api)
+        self.app.router.add_post("/admin/api/app-users", self._admin_app_user_create)
+        self.app.router.add_post("/admin/api/app-users/{user_id}/invite", self._admin_app_user_invite)
+        self.app.router.add_post("/admin/api/app-users/{user_id}/revoke", self._admin_app_user_revoke)
         self._login_failures: dict[str, list[float]] = {}     # ip -> 最近失败时间
         self.app.router.add_get("/tv/{room_id}/{version}/index.m3u8", self._tv_playlist)
         self.app.router.add_get("/tv/{room_id}/{version}/s/{n}", self._tv_segment)
@@ -543,6 +554,66 @@ class WatchServer:
         return web.json_response(self.admin_snapshot(), headers={"Cache-Control": "no-store"},
                                  dumps=lambda o: json.dumps(o, ensure_ascii=False))
 
+    # ---------------- 管理后台：App 用户 ----------------
+    def _check_app_admin(self, request: web.Request) -> AppUserStore:
+        if self.admin_key is None or self.app_users is None:
+            raise web.HTTPNotFound()
+        if not self._admin_ok(request):
+            raise web.HTTPUnauthorized()
+        return self.app_users
+
+    @staticmethod
+    def _app_user_info(u: AppUser) -> dict:
+        # Discord 的 ID 超过 JS 能精确表示的整数范围，按字符串给
+        return {"id": u.id, "name": u.name, "discord_user_id": str(u.discord_user_id),
+                "channel_id": str(u.channel_id), "created_at": u.created_at, "revoked": u.revoked}
+
+    @staticmethod
+    def _snowflake(v) -> int | None:
+        if isinstance(v, bool):
+            return None
+        if isinstance(v, int):
+            return v if v > 0 else None
+        if isinstance(v, str) and v.strip().isascii() and v.strip().isdigit() and len(v.strip()) <= 20:
+            n = int(v.strip())
+            return n if n > 0 else None
+        return None
+
+    async def _admin_app_user_create(self, request: web.Request) -> web.StreamResponse:
+        users = self._check_app_admin(request)
+        try:
+            body = await request.json()
+        except (ValueError, UnicodeError):
+            body = None
+        if not isinstance(body, dict):
+            raise web.HTTPBadRequest(text="请求不对")
+        name = body.get("name")
+        name = name.strip() if isinstance(name, str) else ""
+        discord_id, channel_id = self._snowflake(body.get("discord_user_id")), self._snowflake(body.get("channel_id"))
+        if not name or len(name) > APP_USER_NAME_MAX or discord_id is None or channel_id is None:
+            raise web.HTTPBadRequest(text="名字、Discord 用户 ID、频道 ID 都要填（ID 是数字）")
+        user, code = users.create(name, discord_id, channel_id)
+        log.info("watch admin created app user %s (%s)", user.id, user.name)
+        return web.json_response({"user": self._app_user_info(user), "invite_code": code}, headers={"Cache-Control": "no-store"},
+                                 dumps=lambda o: json.dumps(o, ensure_ascii=False))
+
+    async def _admin_app_user_invite(self, request: web.Request) -> web.StreamResponse:
+        users = self._check_app_admin(request)
+        user_id = request.match_info["user_id"]
+        code = users.reinvite(user_id)
+        if code is None:
+            raise web.HTTPNotFound()
+        log.info("watch admin re-invited app user %s", user_id)
+        return web.json_response({"invite_code": code}, headers={"Cache-Control": "no-store"})
+
+    async def _admin_app_user_revoke(self, request: web.Request) -> web.StreamResponse:
+        users = self._check_app_admin(request)
+        user_id = request.match_info["user_id"]
+        if not users.revoke(user_id):
+            raise web.HTTPNotFound()
+        log.info("watch admin revoked app user %s", user_id)
+        return web.json_response({"ok": True}, headers={"Cache-Control": "no-store"})
+
     def _stats_now(self) -> dict | None:
         if self.stats is None:
             return None
@@ -614,6 +685,8 @@ class WatchServer:
             "blocked": [{"ip": e.ip, "id": e.id, "country": e.country, "rooms": list(e.rooms), "hits": e.hits,
                          "first_at": e.first_at, "last_at": e.last_at}
                         for e in self.blocks.all()] if self.blocks is not None else [],
+            "app_users": [self._app_user_info(u) for u in sorted(self.app_users.all(), key=lambda u: u.created_at)]
+            if self.app_users is not None else [],
         }
 
     # ---------------- 推送 ----------------
