@@ -445,6 +445,44 @@ def test_tick_no_finished_for_tv():
     check("tv 不通知 finished", finished_count() == 0)
 
 
+def test_app_room_reclaim():
+    m = RoomManager(clock=clock)
+    r = m.create(5, 7, "小明", yt("a"), app_user="u1")
+    owner = m.connect(r.room_id, None, r.owner_key)
+    check("app room: key makes host", r.host_id == owner.viewer_id)
+    other = m.connect(r.room_id, None, None)
+    m.disconnect(r.room_id, owner.viewer_id)
+    now[0] += wr.GRACE_SECONDS + 1
+    m.tick()
+    check("app room: host passes on after grace", r.host_id == other.viewer_id)
+    back = m.connect(r.room_id, owner.viewer_id, r.owner_key)
+    check("app room: creator reclaims with key", r.host_id == back.viewer_id and r.owner_viewer_id == back.viewer_id)
+
+
+def test_app_room_reclaim_twice():
+    m = RoomManager(clock=clock)
+    r = m.create(5, 7, "小明", yt("a"), app_user="u1")
+    a = m.connect(r.room_id, None, r.owner_key)
+    b = m.connect(r.room_id, None, r.owner_key)   # 另一台设备
+    check("app room: second key use takes host", r.host_id == b.viewer_id)
+    m.disconnect(r.room_id, b.viewer_id)
+    now[0] += wr.GRACE_SECONDS + 1
+    m.tick()
+    check("app room: still has a host", r.host_id == a.viewer_id)
+
+
+def test_discord_room_key_once():
+    m = RoomManager(clock=clock)
+    r = m.create(5, 7, "小明", yt("a"))
+    owner = m.connect(r.room_id, None, r.owner_key)
+    other = m.connect(r.room_id, None, None)
+    m.disconnect(r.room_id, owner.viewer_id)
+    now[0] += wr.GRACE_SECONDS + 1
+    m.tick()
+    m.connect(r.room_id, owner.viewer_id, r.owner_key)
+    check("discord room: key does not reclaim", r.host_id == other.viewer_id)
+
+
 if __name__ == "__main__":
     import logging
     logging.disable(logging.CRITICAL)
@@ -470,6 +508,9 @@ if __name__ == "__main__":
     test_tv_limit()
     test_tv_control_and_switch()
     test_tick_no_finished_for_tv()
+    test_app_room_reclaim()
+    test_app_room_reclaim_twice()
+    test_discord_room_key_once()
     passed = sum(1 for _, ok in results if ok)
     print(f"\n{passed}/{len(results)} passed")
     sys.exit(0 if passed == len(results) else 1)

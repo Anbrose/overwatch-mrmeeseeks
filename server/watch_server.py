@@ -585,6 +585,7 @@ class WatchServer:
                          "online": m.connections > 0} for m in room.present()],
             "host": room.host_name() if room.present() else None,
             "creator": room.creator_name,
+            "app_user": room.app_user,
             "created_at": room.created_at,
             "age": max(0.0, self.rooms.clock() - room.created_at),
             "version": room.version,

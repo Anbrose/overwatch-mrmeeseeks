@@ -200,11 +200,24 @@ def test_cards_kept():
     asyncio.run(run())
 
 
+def test_store_roundtrip_app_user():
+    now = [1000.0]
+    m, _ = setup(None, now)
+    r = m.create(7, 42, "小明", mkvod(), app_user="u1")
+    d = json.loads(json.dumps(dump_room(r)))
+    check("app_user roundtrip", load_room(d, m.clock, 1000.0).app_user == "u1")
+    d.pop("app_user", None)
+    check("old format app_user None", load_room(d, m.clock, 1000.0).app_user is None)
+    r2 = m.create(7, 42, "小明", mkvod())
+    check("discord room app_user None", load_room(json.loads(json.dumps(dump_room(r2))), m.clock, 1000.0).app_user is None)
+
+
 if __name__ == "__main__":
     test_roundtrip()
     test_restore_grace()
     test_downtime_and_bad_files()
     test_cards_kept()
+    test_store_roundtrip_app_user()
     failed = [n for n, ok in results if not ok]
     print(f"\n{len(results) - len(failed)}/{len(results)} passed")
     sys.exit(1 if failed else 0)

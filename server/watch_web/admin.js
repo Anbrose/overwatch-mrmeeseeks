@@ -126,7 +126,7 @@
       a.rel = "noopener";
       idCell.appendChild(a);
       tr.appendChild(idCell);
-      tr.appendChild(el("td", "nowrap", channelText(r.channel)));
+      tr.appendChild(el("td", "nowrap", r.app_user ? `App · ${r.creator}` : channelText(r.channel)));
       const title = el("td", "title-cell");
       title.appendChild(el("div", null, r.title || "（无标题）"));
       title.appendChild(el("div", "muted", r.source_label + (r.episode_count ? ` · 共 ${r.episode_count} 集` : "")));
