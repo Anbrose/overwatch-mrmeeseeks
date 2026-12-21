@@ -6,6 +6,7 @@
 - VodSearch.search：并发查询所有接口；单个接口出错只记日志，全部出错才报 SearchUnavailable。
 """
 import asyncio
+import datetime
 import json
 import logging
 import re
@@ -156,6 +157,48 @@ def episode_key(label: str) -> str:
     return _KEY_NOISE.sub("", unicodedata.normalize("NFKC", label or "").casefold())
 
 
+_DATE = re.compile(r"第?(?<!\d)(20\d{2})(\d{2})(\d{2})(?!\d)期?")
+_ISSUE = re.compile(r"第0*(\d{1,4})期|^-0*(\d{1,4})$")
+_PART = re.compile(r"[上中下](?=\W*$)")
+
+
+def _label_date(label: str) -> tuple[datetime.date | None, str]:
+    """副标题里的播出日期，和去掉日期后剩下的字；没有（或不是真的日期）→ (None, 原文)。"""
+    text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", label))
+    m = _DATE.search(text)
+    try:
+        return (datetime.date(*map(int, m.groups())), text[:m.start()] + text[m.end():]) if m else (None, text)
+    except ValueError:
+        return None, text
+
+
+def airing_order(eps: list[Episode]) -> list[Episode]:
+    """带日期的分段（「20261105下」「20261022第1期」）按播出顺序排：有的资源站会把下排在上前面，
+    选集表和自动播下一集都跟着这个顺序。先按日期；同一天正片在前，沉浸版 / 加更版等按资源站的先后各自成组；
+    组内按期数、上中下。没日期的跟着它前面那一个。多数分段不带日期时没有可靠依据，保持原顺序。"""
+    parsed = [_label_date(e.label) for e in eps]
+    if sum(d is not None for d, _ in parsed) * 2 <= len(eps):
+        return eps
+    groups: dict[tuple, list] = {}   # (日期, 种类) -> [(期数, 上中下, [分段, 跟着它的…])]，字典顺序就是资源站的先后
+    out: list[Episode] = []          # 开头没日期的（主题曲之类）留在开头
+    follow = out
+    for e, (d, text) in zip(eps, parsed):
+        if d is None:
+            follow.append(e)
+            continue
+        head = text.split(":", 1)[0]   # 「第1期:许飞」冒号后面是这一期的标题，不是种类
+        issue, part = _ISSUE.search(head), _PART.search(head)
+        kind = _KEY_NOISE.sub("", _PART.sub("", _ISSUE.sub("", head)))
+        follow = [e]
+        groups.setdefault((d, kind), []).append(
+            (int(issue[1] or issue[2]) if issue else None, "上中下".index(part[0]) if part else 0, follow))
+    for _, rows in sorted(groups.items(), key=lambda g: (g[0][0], g[0][1] != "")):
+        by_issue = all(r[0] is not None for r in rows)   # 只有一部分写了期数就没法比，只看上中下
+        for r in sorted(rows, key=lambda r: (r[0] if by_issue else 0, r[1])):
+            out += r[2]
+    return out
+
+
 def parse_sources_env(raw: str | None) -> list[tuple[str, str]]:
     if raw is None:
         raw = DEFAULT_VOD_SOURCES
@@ -195,7 +238,7 @@ def _parse_episodes(raw: str) -> list[Episode]:
         url = url.strip()
         label = re.sub(r"\s+", " ", label).strip()[:LABEL_MAX] if sep else ""
         eps.append(Episode(label or f"第{n:02d}集", url))
-    return eps
+    return airing_order(eps)
 
 
 def parse_detail(resp: dict, api_name: str) -> list[Show]:
