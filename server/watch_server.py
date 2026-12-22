@@ -2,6 +2,10 @@
 
 路由：
 - GET /                                        首页：输房间号进房（电视浏览器用）；GET /j?c=<房间号> 规范化后 303 到 /r/，没有就 404
+- POST /device {device: 令牌|null}               绑定电视用（见 watch_tvs）：电视网页每隔几秒问一次。没绑定 →
+                                               {paired: false, code, expires_in}；绑定了 → {paired: true, name, owner,
+                                               room: {id, title}|null}（room 是主人最新开的、还没结束的房间）。
+                                               令牌没带或不认识时回复里多一个 device（新令牌，网页存起来）；没配 tv_devices 时 404
 - GET /r/{room_id}                          房间页（index.html）；房间不存在 → 404 页面
 - GET /static/{name}                        watch_web 下白名单里的文件
 - GET /ws/{room_id}                         WebSocket（协议见 watch_web/player.js）
@@ -71,6 +75,7 @@ import aiohttp
 from aiohttp import web
 
 from app_users import AppUser, AppUserStore
+from watch_tvs import TvDeviceStore
 import tv_net
 import tv_relay
 import tv_stream
@@ -265,7 +270,8 @@ class WatchServer:
                  requests: RequestStore | None = None, stats: SystemStats | None = None,
                  channel_name: Callable[[int], str | None] | None = None,
                  geo: GeoDB | None = None, blocks: BlockLog | None = None, admin_password: str | None = None,
-                 room_store=None, app_users: AppUserStore | None = None):
+                 room_store=None, app_users: AppUserStore | None = None,
+                 tv_devices: TvDeviceStore | None = None):
         """origin = WATCH_PUBLIC_URL（探测片段跨域用）；recorder 自己注册监听，这里只定时调 tick()。
         allow_http 仅供测试（连本地 http 假上游），生产不要传；vod_prepare_timeout 测试里调小。
         tv_session_factory / ip_allowed 仅供测试放行 127.0.0.1，生产用默认（只连公网地址）。
@@ -275,6 +281,7 @@ class WatchServer:
         room_store（watch_store.RoomStore）：每个 tick 和关闭时存一次房间，重启后由 bot 恢复。
         app_users（app_users.AppUserStore）：管理后台管 App 用户；/api/* 由 watch_api.setup_api 另外挂上。"""
         self.app_users = app_users
+        self.tv_devices = tv_devices          # 绑定的电视（watch_tvs）；None 时 /device 404
         self.room_store = room_store
         self.geo = geo
         self.blocks = blocks
@@ -324,6 +331,7 @@ class WatchServer:
         self.app = web.Application()
         self.app.router.add_get("/", self._join_page)
         self.app.router.add_get("/j", self._join)
+        self.app.router.add_post("/device", self._device)
         self.app.router.add_get("/r/{room_id}", self._page)
         self.app.router.add_get("/static/{name}", self._static)
         self.app.router.add_get("/ws/{room_id}", self._ws)
@@ -441,6 +449,34 @@ class WatchServer:
     # 首页就是「输房间号进房」：给电视、盒子的浏览器用，不用输长网址，也不需要 JS。
     async def _join_page(self, request: web.Request) -> web.StreamResponse:
         return self._join_html("")
+
+    async def _device(self, request: web.Request) -> web.StreamResponse:
+        if self.tv_devices is None:
+            raise web.HTTPNotFound()
+        try:
+            body = await request.json()
+        except Exception:
+            body = None
+        token = body.get("device") if isinstance(body, dict) else None
+        issued, device, pending = self.tv_devices.poll(token if isinstance(token, str) else None)
+        out: dict = {"paired": device is not None}
+        if issued is not None:
+            out["device"] = issued
+        if device is not None:
+            out.update(name=device.name, owner=device.user_name, room=self._tv_target(device.user_id))
+        elif pending is not None:
+            out.update(code=pending.code, expires_in=max(0, round(pending.expires - self.tv_devices.clock())))
+        else:
+            out["code"] = None      # 等配对的电视太多了，稍后再试
+        return web.json_response(out, headers={"Cache-Control": "no-store"})
+
+    def _tv_target(self, user_id: int) -> dict | None:
+        """电视该去的房间：主人最新开的、还没结束的那个。"""
+        mine = [r for r in self.rooms.active() if r.creator_id == user_id]
+        if not mine:
+            return None
+        room = max(mine, key=lambda r: r.created_at)
+        return {"id": room.room_id, "title": room.video.title}
 
     async def _join(self, request: web.Request) -> web.StreamResponse:
         code = normalize_code(request.query.get("c", ""))

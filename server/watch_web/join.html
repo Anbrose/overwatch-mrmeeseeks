@@ -7,13 +7,27 @@
   <style>
     :root { color-scheme: dark; }
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
     html, body {
       margin: 0; min-height: 100vh; background: #0f1115; color: #e6e6e6;
       font: 16px/1.5 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
     }
     body { display: flex; align-items: center; justify-content: center; padding: 24px 16px; }
-    .join { width: 100%; max-width: 420px; text-align: center; }
+    .join { width: 100%; max-width: 560px; text-align: center; }
     h1 { font-size: 22px; font-weight: 600; margin: 0 0 20px; opacity: .9; }
+    .pair { margin: 0 0 36px; }
+    .pair-label { font-size: 18px; opacity: .8; margin: 0 0 8px; }
+    .pair-code { font: 700 72px/1.1 ui-monospace, Menlo, Consolas, monospace; letter-spacing: .25em; margin: 0 0 0 .25em; }
+    .pair-how { font-size: 18px; margin: 12px 0 0; }
+    .pair-how code { font: 600 18px ui-monospace, Menlo, Consolas, monospace; background: #1a1d24; border-radius: 6px; padding: 2px 8px; }
+    .paired-name { font-size: 22px; font-weight: 600; margin: 0 0 6px; }
+    .wait { font-size: 18px; opacity: .7; margin: 0; }
+    .go {
+      display: block; width: 100%; margin: 18px 0 0; font: inherit; font-size: 22px; font-weight: 600; color: #0f1115;
+      background: #7c8cff; border: 0; border-radius: 10px; padding: 16px 20px; cursor: pointer;
+      overflow-wrap: anywhere;
+    }
+    .go:focus { outline: 4px solid #fff; outline-offset: 3px; }
     form { display: flex; gap: 10px; }
     input {
       flex: 1; min-width: 0; font: 600 28px/1 ui-monospace, Menlo, Consolas, monospace; letter-spacing: .2em;
@@ -21,25 +35,97 @@
       border: 1px solid #2a2f3a; border-radius: 8px; padding: 12px 10px;
     }
     input:focus { border-color: #7c8cff; outline: none; }
-    button {
+    button[type=submit] {
       flex: none; font: inherit; font-size: 18px; color: #0f1115; background: #7c8cff;
       border: 0; border-radius: 8px; padding: 0 20px; cursor: pointer;
     }
     button:focus { outline: 2px solid #fff; }
     .err { color: #e5676b; margin: 14px 0 0; }
     .hint { font-size: 13px; opacity: .55; margin: 18px 0 0; }
+    .manual-head { font-size: 14px; opacity: .6; margin: 0 0 10px; }
   </style>
 </head>
 <body>
   <main class="join">
     <h1>一起看</h1>
+    <!-- 绑定电视（见 watch_tvs）：没绑定显示配对码；绑定了就等主人开房，开了自动进去 -->
+    <section id="pair" class="pair" hidden>
+      <div id="unpaired" hidden>
+        <p class="pair-label">这台电视的配对码</p>
+        <p id="code" class="pair-code"></p>
+        <p class="pair-how">在 Discord 里发 <code>@mrmeeseeks 电视 <span id="code2"></span></code></p>
+        <p class="hint">绑定一次就行：以后你开的房间，这台电视会自动进去。</p>
+      </div>
+      <div id="paired" hidden>
+        <p id="paired-name" class="paired-name"></p>
+        <p id="wait" class="wait">等你在 Discord 里开房间，开了会自动进去</p>
+        <button id="go" class="go" type="button" hidden></button>
+      </div>
+    </section>
+    <p class="manual-head">或者输入房间号</p>
     <form action="/j" method="get">
-      <input name="c" placeholder="房间号" maxlength="12" autofocus autocomplete="off"
+      <input name="c" placeholder="房间号" maxlength="12" autocomplete="off"
              autocapitalize="none" autocorrect="off" spellcheck="false" inputmode="text" required>
       <button type="submit">进入</button>
     </form>
     <!--ERROR-->
     <p class="hint">房间号在房间页的「📺 在电视上看」里，6 位，不分大小写。</p>
   </main>
+  <script>
+  // 老电视浏览器也要能跑：只用 ES5 + XMLHttpRequest。
+  (function () {
+    var TOKEN_KEY = "watchTvDevice", FOLLOWED_KEY = "watchTvFollowed", POLL_MS = 3000;
+    function $(id) { return document.getElementById(id); }
+    function get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+    function set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* 存不了就每次都是新电视 */ } }
+    if (!window.XMLHttpRequest || !window.JSON) return;
+    var hasError = !!document.querySelector(".err");
+    var room = null;
+
+    function show(r) {
+      if (r.device) set(TOKEN_KEY, r.device);
+      $("pair").hidden = false;
+      $("unpaired").hidden = r.paired;
+      $("paired").hidden = !r.paired;
+      if (!r.paired) {
+        var code = r.code || "----";
+        $("code").textContent = code;
+        $("code2").textContent = r.code || "（稍后再试）";
+        return;
+      }
+      $("paired-name").textContent = "已绑定：" + (r.owner || "") + "的「" + (r.name || "电视") + "」";
+      room = r.room || null;
+      var go = $("go");
+      if (!room) { go.hidden = true; $("wait").hidden = false; return; }
+      // 主人开了新房间：自动进去（每个房间只自动进一次，自己退出来了就不再拉回去）
+      if (room.id !== get(FOLLOWED_KEY) && !hasError) {
+        set(FOLLOWED_KEY, room.id);
+        location.href = "/r/" + encodeURIComponent(room.id);
+        return;
+      }
+      $("wait").hidden = true;
+      var wasHidden = go.hidden;
+      go.textContent = "回到房间：" + (room.title || room.id);
+      go.hidden = false;
+      if (wasHidden && document.activeElement !== document.querySelector("input")) go.focus();
+    }
+
+    function poll() {
+      var x = new XMLHttpRequest();
+      x.open("POST", "/device");
+      x.setRequestHeader("Content-Type", "application/json");
+      x.onload = function () {
+        if (x.status === 200) { try { show(JSON.parse(x.responseText)); } catch (e) { /* 下次再试 */ } }
+        setTimeout(poll, POLL_MS);
+      };
+      x.onerror = function () { setTimeout(poll, POLL_MS); };
+      x.send(JSON.stringify({ device: get(TOKEN_KEY) }));
+    }
+    $("go").addEventListener("click", function () {
+      if (room) location.href = "/r/" + encodeURIComponent(room.id);
+    });
+    poll();
+  })();
+  </script>
 </body>
 </html>

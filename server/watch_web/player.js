@@ -1564,8 +1564,9 @@
     if (castConnected()) window.WatchCast.stop();
     destroyPlayer();
     ui.start.hidden = true;
-    setStageMessage("房间已结束");
+    setStageMessage(tvPaired ? "房间已结束，马上回到等待页" : "房间已结束");
     renderControls();
+    tvGoHome();
   }
 
   // ---------------------------------------------------------------- user actions
@@ -1967,6 +1968,43 @@
     }
   }
 
+  // ---------------------------------------------------------------- 绑定的电视
+  // 首页（join.html）配对过的电视：localStorage 里有设备令牌。在房间里也每隔几秒问一次 /device，
+  // 主人开了新房间就跳过去（每个房间只自动跳一次，和首页共用 FOLLOWED_KEY）；房间结束了回首页等下一个。
+  const TV_TOKEN_KEY = "watchTvDevice";
+  const TV_FOLLOWED_KEY = "watchTvFollowed";
+  const TV_POLL_MS = 5000;
+  const TV_HOME_MS = 5000;
+  let tvPaired = false;
+  let tvHomeTimer = null;
+  function tvGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
+  function tvSet(k, v) { try { localStorage.setItem(k, v); } catch { /* private mode */ } }
+  async function tvPoll() {
+    const token = tvGet(TV_TOKEN_KEY);
+    if (!token) return;
+    try {
+      const resp = await fetch("/device", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ device: token }), cache: "no-store" });
+      if (resp.ok) {
+        const r = await resp.json();
+        tvPaired = !!r.paired;
+        const target = r.paired && r.room && typeof r.room.id === "string" ? r.room.id : null;
+        if (target === roomId) tvSet(TV_FOLLOWED_KEY, roomId);
+        else if (target && target !== tvGet(TV_FOLLOWED_KEY)) {
+          tvSet(TV_FOLLOWED_KEY, target);
+          location.href = `/r/${encodeURIComponent(target)}`;
+          return;
+        }
+        if (ended && tvPaired && !tvHomeTimer) tvGoHome();
+      }
+    } catch { /* offline: next time */ }
+    setTimeout(tvPoll, TV_POLL_MS);
+  }
+  function tvGoHome() {
+    if (!tvPaired || tvHomeTimer) return;
+    tvHomeTimer = setTimeout(() => { location.href = "/"; }, TV_HOME_MS);
+  }
+
   // ---------------------------------------------------------------- boot
 
   if (window.WatchCast) {
@@ -1980,4 +2018,5 @@
   setInterval(syncTick, SYNC_MS);
   setInterval(renderProgress, 250);
   connect();
+  tvPoll();
 })();
