@@ -15,6 +15,8 @@
   @mrmeeseeks region <赛区> [off]       把当前频道绑定成某赛区的频道（赛事推送和开播通知共用），见 regions.py
   @mrmeeseeks live add|remove|list     按赛区登记 B 站直播间，开播时通知，见 live_watch.py
   @mrmeeseeks 一起看 <链接、片名或台名>  开一起看房间（B 站 / YouTube 链接，按片名搜影视，或按台名看电视直播；也可写 watch），见 watch_ui.py
+  @mrmeeseeks 电视 [配对码 [名字]]  绑定电视：电视打开一起看首页显示配对码，绑定后你开的房间电视自动进去；
+                         不带参数列出你的电视，`电视 解绑 <名字|全部>` 解绑，见 watch_tvs.py（也可写 tv）
   @mrmeeseeks <问题>     英雄问答（数值、补丁、几枪击杀），见 hero_qa.py
 
 功能许愿频道（WISH_CHANNEL_ID）只接受表单提交，见 wishes.py；许愿子区里的 @ 用来改方案，见 wish_plan.py。
@@ -80,6 +82,7 @@ from watch_progress import ProgressRecorder, ProgressStore
 from watch_requests import DAILY_LIMIT as REQUEST_DAILY_LIMIT, RequestStore
 from watch_rooms import RoomManager
 from watch_store import RoomStore
+from watch_tvs import NAME_MAX, MAX_PER_USER, TooManyTvs, TvDeviceStore
 from app_users import AppUserStore
 from watch_api import setup_api
 from watch_server import WatchServer, load_admin_key
@@ -115,7 +118,7 @@ HELP_TEXT = (
     "`live remove <url>`, `live list`\n"
     "`@mrmeeseeks patches here` / `patches off` Post a summary of each new official Overwatch patch in this channel "
     "(needs Manage Channels); `patches status` shows the latest patch\n"
-    "`@mrmeeseeks 一起看 <Bilibili/YouTube link, show name or TV channel>` (or `watch`) Open a watch-together room with synced playback\n"
+    "`@mrmeeseeks 一起看 <Bilibili/YouTube link, show name or TV channel>` (or `watch`) Open a watch-together room with synced playback; `电视 <code>` pairs a TV\n"
     "`@mrmeeseeks help` Show this help\n"
     "In DMs, no `@mrmeeseeks` needed (admins can read DMs)\n"
     "`@mrmeeseeks wishes [game] [7d]` (admins) Get feature wishes with their votes as a CSV by DM\n"
@@ -125,7 +128,7 @@ HELP_TEXT = (
     "`Tracer HP`, `how many Cassidy headshots kill Mauga at 30m?`"
 )
 COMMANDS = ("connect", "status", "disconnect", "help", "analyze", "label", "announce")
-ARG_COMMANDS = ("player", "esports", "patches", "wishes", "region", "live", "predictions", "一起看", "watch")     # 带参数的指令；参数保留大小写（BattleTag 大小写敏感）
+ARG_COMMANDS = ("player", "esports", "patches", "wishes", "region", "live", "predictions", "一起看", "watch", "电视", "tv")     # 带参数的指令；参数保留大小写（BattleTag 大小写敏感）
 LIVE_USAGE = ("Usage: `@mrmeeseeks live add <region> <Bilibili room url or id> [label]`, "
               "`live remove <room url or id>` or `live list`. Bind the region's channel first with `@mrmeeseeks region <region>`.")
 ASK_COOLDOWN_SECONDS = 5
@@ -400,6 +403,8 @@ class MeeseeksBot(discord.Client):
             await self._announce(message)
         elif cmd in ("一起看", "watch"):
             await self._watch(message, arg)
+        elif cmd in ("电视", "tv"):
+            await self._tv(message, arg)
         elif cmd == "help":
             await message.reply(HELP_TEXT)
         else:
@@ -620,6 +625,49 @@ class MeeseeksBot(discord.Client):
         channel = await self._channel(channel_id)
         await channel.get_partial_message(message_id).edit(content=text, view=view,
                                                            allowed_mentions=discord.AllowedMentions.none())
+
+    async def _tv(self, message: discord.Message, arg: str) -> None:
+        """绑定电视（watch_tvs）：`电视 <配对码> [名字]` 绑定，`电视` 列出，`电视 解绑 <名字|全部>` 解绑。"""
+        tvs = self.watch_server.tv_devices if self.watch_server is not None else None
+        if tvs is None:
+            await message.reply("一起看功能没有启用。")
+            return
+        user = message.author
+        head, _, rest = arg.strip().partition(" ")
+        rest = rest.strip()
+        none = discord.AllowedMentions.none()
+        if not head or head.lower() in ("列表", "list"):
+            mine = tvs.for_user(user.id)
+            if not mine:
+                text = (f"你还没有绑定电视。电视浏览器打开 {self.watch_ui.public_url if self.watch_ui else '一起看首页'}，"
+                        "照着屏幕上的配对码发 `@mrmeeseeks 电视 <配对码>`。")
+            else:
+                text = "你的电视：" + "、".join(f"「{d.name}」" for d in mine) + "。你开的房间它们会自动进去。"
+            await message.reply(text, allowed_mentions=none)
+            return
+        if head in ("解绑", "删除") or head.lower() in ("remove", "unpair"):
+            if not rest:
+                await message.reply("用法：`@mrmeeseeks 电视 解绑 <名字>`，或 `电视 解绑 全部`", allowed_mentions=none)
+                return
+            gone = tvs.remove(user.id, rest)
+            await message.reply("已解绑：" + "、".join(f"「{d.name}」" for d in gone) if gone
+                                else f"你没有叫「{rest}」的电视。发 `@mrmeeseeks 电视` 看看你的电视叫什么。",
+                                allowed_mentions=none)
+            return
+        if not re.fullmatch(r"\d{4}", head):
+            await message.reply("用法：`@mrmeeseeks 电视 <电视上的 4 位配对码> [名字]`，名字可以不写，"
+                                f"最多 {NAME_MAX} 个字。", allowed_mentions=none)
+            return
+        try:
+            device = tvs.claim(head, user.id, user.display_name, rest)
+        except TooManyTvs:
+            await message.reply(f"你已经绑定了 {MAX_PER_USER} 台电视，先解绑一台再来。", allowed_mentions=none)
+            return
+        if device is None:
+            await message.reply("没有这个配对码，或者已经过期了。看看电视上现在显示的是哪 4 位数。", allowed_mentions=none)
+            return
+        await message.reply(f"✅ 绑定好了：「{device.name}」。以后你开的一起看房间，这台电视会自动进去。",
+                            allowed_mentions=none)
 
     async def _watch(self, message: discord.Message, arg: str) -> None:
         ui, sources = self.watch_ui, self.watch_sources
@@ -1239,13 +1287,14 @@ async def main() -> None:
         else:
             log.info("Watch geo restriction disabled (WATCH_ALLOWED_COUNTRIES is empty)")
         app_users = AppUserStore(state_dir / "watch_app_users.json")      # App 用户：管理后台发邀请码
+        tv_devices = TvDeviceStore(state_dir / "watch_tvs.json")           # 绑定的电视：Discord 里输电视上的配对码
         watch_server = WatchServer(watch_rooms, watch_sources, host=os.environ.get("WATCH_HOST", "").strip() or "0.0.0.0",
                                    port=int(os.environ.get("WATCH_PORT", "").strip() or "8080"),
                                    origin=watch_url, recorder=recorder, admin_key=admin_key, requests=watch_requests,
                                    stats=SystemStats(disk_path=state_dir), geo=geo, blocks=blocks,
                                    admin_password=os.environ.get("WATCH_ADMIN_PASSWORD", "").strip() or None,
                                    room_store=RoomStore(state_dir / "watch_rooms.json", watch_rooms),
-                                   app_users=app_users)
+                                   app_users=app_users, tv_devices=tv_devices)
         # 部署会重启进程：把重启前的房间接回来，正在看的人连回来就能接着看
         watch_server.room_store.restore()
         watch_ui = WatchUI(watch_rooms, watch_url, CardStore(state_dir / "watch_cards.json"), requests=watch_requests)

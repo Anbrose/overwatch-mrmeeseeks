@@ -40,13 +40,14 @@
 | `server/tv_relay.py` | 一起看电视直播的中继：每个 (房间, 版本) 一个 `LiveStream`，把上游媒体列表改写成只含本站 `/tv/...` 路径的列表（1 秒内的请求合并），按编号转发分片（缓存 12 个、单个上限 20 MB），判定断流（10 秒没有列表、10 秒没有新分片——序号和最后一个分片地址都不变——或连续 3 个分片失败） |
 | `server/watch_server.py` | 一起看 HTTP / WebSocket 服务（aiohttp）：首页（输房间号进房）、房间页、静态文件、同步协议、B 站转流和 MPD、vod 播放列表（带 CORS，给 Chromecast 接收端）、电视直播中继和自动换源（`prepare_tv`）、管理后台（`/admin`，密钥 + 密码登录、房间快照、资源用量）、地区限制的拦截点 |
 | `server/watch_service.py` | 一起看服务层：搜索（影视 + 台名）、台名匹配、建 vod / 电视 / 链接房间、「没有我想看的」记录。Discord bot 和 App 的 `/api/*` 调同一个 `WatchService`；`Creator.app_user` 非空表示 App 开的房间。不依赖 Discord |
+| `server/watch_tvs.py` | 绑定的电视（`STATE_DIR/watch_tvs.json`）：电视首页轮询 `/device` 拿 4 位配对码（内存里，10 分钟换新），Discord `@mrmeeseeks 电视 <码>` 绑给发消息的人；设备令牌由服务器发、存电视 localStorage，这里只存 SHA-256 摘要；每人最多 10 台、可起名、同名替换、解绑 |
 | `server/app_users.py` | App 用户存储（`STATE_DIR/watch_app_users.json`）：管理后台发 8 位邀请码（7 天有效、一次性），App 用邀请码换令牌；令牌和邀请码只存 SHA-256 摘要；每人一个有效令牌；可作废；Discord 关联可选：关联的用户进度按频道、求片按 Discord 用户 ID 与 Discord 共用，没关联的按 `app:<id>` 单独记（房主找回对两者都开放） |
 | `server/watch_api.py` | App 的 HTTP 接口（`setup_api` 挂在 `WatchServer.app` 上）：`/api/*` 和 `/.well-known/apple-app-site-association`，见下方「App 接口」 |
 | `server/watch_ui.py` | 一起看的 Discord 部分：房间卡片（只有公开链接）、房主链接文案（bot 私信或 ephemeral 发给发起人）、搜索选单（`DynamicItem`，含部分匹配的电视台）、人数更新、「没有我想看的」/「我正在寻找这一部影视资源」按钮（`RequestButton`，片名在 custom_id 里） |
 | `server/watch_requests.py` | 「想看但没有」的记录（`STATE_DIR/watch_requests.json`）：每人每天 `WATCH_REQUEST_DAILY_LIMIT` 次（悉尼 0 点重置）、同一天同一部去重、最多 2000 条、按规范化片名合并统计；不依赖 Discord |
 | `server/geoip.py` | 地区限制：下载五大 RIR 的 delegated-extended 分配表（每周刷新，缓存 `geoip.json`）、IP → 国家（v4 用 `array` 二分，v6 用 list）、放行判定（内网 LOCAL 放行，没加载时 `allowed=None` 即不拦）、`client_ip`（代理后取 `X-Forwarded-For` 最后一段）、`BlockLog`（被拦 IP 的编号、国家、房间、次数，`STATE_DIR/watch_blocked.json`） |
 | `server/sysstats.py` | 服务器资源采样：`/proc/stat`（整机 CPU）、`/proc/meminfo`、`/proc/loadavg`、`/proc/net/dev`（容器网卡上下行）、`/proc/self/stat|status`（bot 进程 CPU、RSS）、cgroup v2/v1 内存、磁盘；两次采样之差算百分比和速率，读不到就是 None |
-| `server/watch_web/` | 一起看网页：`index.html`、`player.js`（播放器、同步、权限面板、直播模式、地区受限提示、投屏按钮和远端同步策略、小窗（画中画）按钮、「在电视上看」二维码）、`cast.js`（Chromecast 发送端：懒加载 Google Cast SDK、会话、加载播放列表、远端播放状态）、`join.html`（首页）、`style.css`、`admin.html` + `admin.js`（管理后台，每 5 秒轮询 `/admin/api`）。vod 房间建播放器时把房间当前位置作为 hls.js 的 `startPosition`，第一个分片就从那里取（不从 0 开始再跳过去，慢网观众少等一个分片）。vod 和直播房间只要浏览器有 MSE 就用 hls.js，不信 `canPlayType` 的原生 HLS（Android Chrome 等常以「格式不支持」失败）；原生只给没有 MSE 的 iPhone Safari、hls.js 脚本加载不了时，以及 Safari 播 vod 时（保留 AirPlay，MediaSource 投不出去）。房主的播放器在 vod 线路上失败时自动发 `next_line`（每集每条线路一次，`autoSwitch`），因为服务器的探测代表不了房主所在网络 |
+| `server/watch_web/` | 一起看网页：`index.html`、`player.js`（播放器、同步、权限面板、直播模式、地区受限提示、投屏按钮和远端同步策略、小窗（画中画）按钮、「在电视上看」二维码）、`cast.js`（Chromecast 发送端：懒加载 Google Cast SDK、会话、加载播放列表、远端播放状态）、`join.html`（首页：绑定电视的配对码和等待页 + 输房间号，脚本只用 ES5 照顾老电视浏览器）、`style.css`、`admin.html` + `admin.js`（管理后台，每 5 秒轮询 `/admin/api`）。vod 房间建播放器时把房间当前位置作为 hls.js 的 `startPosition`，第一个分片就从那里取（不从 0 开始再跳过去，慢网观众少等一个分片）。vod 和直播房间只要浏览器有 MSE 就用 hls.js，不信 `canPlayType` 的原生 HLS（Android Chrome 等常以「格式不支持」失败）；原生只给没有 MSE 的 iPhone Safari、hls.js 脚本加载不了时，以及 Safari 播 vod 时（保留 AirPlay，MediaSource 投不出去）。房主的播放器在 vod 线路上失败时自动发 `next_line`（每集每条线路一次，`autoSwitch`），因为服务器的探测代表不了房主所在网络 |
 | `client/client.py` | 本地客户端：连接/重连、配对码输入、Tab 监听、两段截图、上传 |
 
 ## 客户端状态
@@ -94,7 +95,8 @@
 
 | 路由 | 说明 |
 |---|---|
-| `GET /` | 首页：输房间号进房的表单（`join.html`，电视浏览器用，不需要 JS） |
+| `GET /` | 首页（`join.html`，电视浏览器用）：绑定电视的配对码 / 等待开房，以及输房间号进房的表单（表单不需要 JS） |
+| `POST /device` | 绑定电视的轮询（见 `watch_tvs.py`）：`{device}` → 没绑定 `{paired: false, code, expires_in}`，绑定了 `{paired: true, name, owner, room}`（`room` 是主人最新开的、还没结束的房间 `{id, title}` 或 null）；令牌没带或不认识时多回一个新的 `device`。首页每 3 秒、电视浏览器里的房间页每 5 秒问一次：每个房间只自动进一次（localStorage `watchTvFollowed`），房间结束 5 秒后回首页 |
 | `GET /j?c=<房间号>` | 去空格横线、转小写后，房间存在就 303 到 `/r/<id>`，否则 404 回首页并提示 |
 | `GET /r/{room_id}` | 房间页（`index.html`）；房主链接带 `?k=<密钥>`，页面连上后会把它从地址栏去掉。房间不存在返回「房间不存在或已经结束」 |
 | `GET /static/{name}` | `player.js`、`cast.js`、`style.css` 等静态文件（白名单 `STATIC_FILES`） |

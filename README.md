@@ -323,7 +323,7 @@ journalctl -u mrmeeseeks -f      # 查看日志
 | `ANTHROPIC_API_KEY` | 否 | 空 | 留空则只识别截图，不给建议 |
 | `CLAUDE_MODEL` | 否 | `claude-sonnet-5` | 给建议用的模型；想更快可换成 `claude-haiku-4-5-20251001`。可用模型见[模型列表](https://platform.claude.com/docs/en/models/overview) |
 | `ADVISE_EFFORT` | 否 | `low` | 给建议时的思考强度（`low`/`medium`/`high`），越高越慢 |
-| `STATE_DIR` | 否 | `state/` | 标注的模板、待标注队列、许愿次数（`wishes.json`）、赛区频道绑定（`regions.json`）、直播源（`live_sources.json`）、赛事竞猜（`predictions.db`）、公告的各语言版本（`announcements/`）、一起看的进度（`watch_progress.json`）、还开着的房间（`watch_rooms.json`，部署重启后接回来）、「没有我想看的」记录（`watch_requests.json`）、被拦 IP（`watch_blocked.json`）、App 用户和令牌摘要（`watch_app_users.json`）和后台密钥（`watch_admin_key`）存放位置；Docker 部署时是挂载的 `/state` |
+| `STATE_DIR` | 否 | `state/` | 标注的模板、待标注队列、许愿次数（`wishes.json`）、赛区频道绑定（`regions.json`）、直播源（`live_sources.json`）、赛事竞猜（`predictions.db`）、公告的各语言版本（`announcements/`）、一起看的进度（`watch_progress.json`）、还开着的房间（`watch_rooms.json`，部署重启后接回来）、「没有我想看的」记录（`watch_requests.json`）、被拦 IP（`watch_blocked.json`）、App 用户和令牌摘要（`watch_app_users.json`）、绑定的电视（`watch_tvs.json`）和后台密钥（`watch_admin_key`）存放位置；Docker 部署时是挂载的 `/state` |
 | `WS_HOST` | 否 | `0.0.0.0` | WebSocket 监听地址；用反向代理时改为 `127.0.0.1` |
 | `WS_PORT` | 否 | `8765` | WebSocket 端口 |
 | `MIN_SNAPSHOT_INTERVAL` | 否 | `5` | 同一客户端两次分析的最短间隔（秒） |
@@ -391,6 +391,7 @@ python client\client.py --help
 | `@mrmeeseeks predictions` / `predictions reset` | 赛事竞猜：每天悉尼时间 10:00 预告之后，每场官方比赛在它的赛区频道（或默认频道）发一条竞猜消息，附一张对阵图（双方队徽和按职责排列的报名阵容、教练），点按钮押胜者，开赛前可以改。开赛时截止并公布谁押了谁，赛果出来后在剧透遮罩里揭晓谁猜中；猜中得 1 分，押冷门猜中最多 3 分。每周一 10:00 在默认频道发上周榜和称号。`predictions` 查看本周榜、赛季榜和自己的排名；`predictions reset` 开新赛季（需要"管理服务器"权限） |
 | `@mrmeeseeks region <赛区>` / `region <赛区> off` / `region` | 把当前频道绑定成某个赛区的频道（需要"管理频道"权限）。该赛区的比赛预告、提醒、赛果和开播通知都发到这里。赛区名：`cn`、`asia`、`korea`、`japan`、`pacific`、`emea`、`na`、`world`（总决赛、季中赛）、`owwc`（世界杯）。不带参数列出所有绑定 |
 | `@mrmeeseeks live add <赛区> <B 站直播间链接或房间号> [名字]` / `live remove <链接或房间号>` / `live list` | 开播通知：手动登记 B 站直播间，开播时在该赛区的频道里发一条带标题和封面的消息（需要"管理消息"权限）。短号自动解析；不写名字用主播昵称 |
+| `@mrmeeseeks 电视 <配对码> [名字]` / `电视` / `电视 解绑 <名字\|全部>`（或 `tv`） | 绑定电视：电视浏览器打开一起看首页显示配对码，绑定后你开的房间电视自动进去。见下方「投屏」 |
 | `@mrmeeseeks 一起看 <B 站或 YouTube 链接、片名 或 台名>`（或 `watch`） | 一起看：开一个同步观看房间，频道里发房间卡片和公开链接，带密钥的房主链接只私下发给发起人。片名会去资源站搜索，见下方「按片名搜索」；台名（如 `东方卫视`、`CCTV1`）开电视直播，见下方「电视直播」。见下方「一起看」。需要设置 `WATCH_PUBLIC_URL` |
 | `@mrmeeseeks patches here` / `patches off` / `patches status` | 补丁推送频道：每 3 小时检查一次[官方补丁说明](https://overwatch.blizzard.com/en-us/news/patch-notes/)，有新补丁就发一篇要点式摘要并附原文链接：每个改动的英雄名前有头像，下面固定分 **Basic Info / Abilities / Perks** 三项（没有改动写 None）；改动内容用英文，英雄、武器、技能、威能名写成「英文/简体中文/韩文」（例如 `Roadhog/路霸/로드호그`、`Chain Hook/链钩/사슬 갈고리`），技能名后面标出 PC 默认键位（如 `Shift`），描述里顺带提到的技能也标（来源：补丁原文 > 官方技能名 > Wiki；都没有的写进 `server/keybinds.json` 手动标注，启动日志会列出缺键位的技能），中文取自国服官网、韩文取自韩服官网的同一篇补丁，找不到的语言留空。`here` 设置后会立刻发一次最新的补丁。`here`/`off` 需要"管理频道"权限；摘要需要 `ANTHROPIC_API_KEY`，没有时只列出改动的英雄 |
 
@@ -433,9 +434,11 @@ python client\client.py --help
 
 #### 投屏
 
-在电视上看有两种办法。
+在电视上看有三种办法。
 
-**电视自己进房间（任何片源都行）**：房间页右上角「📺 在电视上看」会显示二维码和 6 位房间号。电视或盒子的浏览器打开网站首页（`WATCH_PUBLIC_URL`，首页就是一个输房间号的框，不分大小写），输入房间号就进了；手机扫二维码也能进。电视进来是普通观众，播放还是在手机或电脑上控制。iPhone 配 Chromecast 的组合用这个办法（Chromecast with Google TV 装一个浏览器即可）。
+**绑定电视（推荐，绑一次就不用再输房间号）**：电视或盒子的浏览器打开网站首页（`WATCH_PUBLIC_URL`），屏幕上会显示 4 位配对码。在 Discord 里发 `@mrmeeseeks 电视 <配对码>`（也可以写 `tv`；后面可以加个名字，如 `电视 4821 客厅`，不写就是「电视1」「电视2」…），这台电视就绑到你名下。之后你开的一起看房间，这台电视几秒内自动进去；电视已经在某个房间里时你又开了新房间，它也会跳过去；房间结束后回到首页等下一个。每个房间只自动进一次：在电视上退回首页不会被拉回去，首页会显示「回到房间」按钮。一个人可以绑多台电视（最多 10 台），开房时都会进去；别人开的房间不会把你的电视拉走。`@mrmeeseeks 电视` 列出你的电视，`电视 解绑 <名字>` 或 `电视 解绑 全部` 解绑。配对码 10 分钟换一个；服务器只存电视令牌的 SHA-256 摘要（`STATE_DIR/watch_tvs.json`），令牌本身存在电视浏览器里（清掉浏览器数据就要重新绑定）。电视进来仍然是普通观众。
+
+**电视输房间号进房间（任何片源都行）**：房间页右上角「📺 在电视上看」会显示二维码和 6 位房间号。电视或盒子的浏览器打开网站首页（`WATCH_PUBLIC_URL`，首页就是一个输房间号的框，不分大小写），输入房间号就进了；手机扫二维码也能进。电视进来是普通观众，播放还是在手机或电脑上控制。iPhone 配 Chromecast 的组合用这个办法（Chromecast with Google TV 装一个浏览器即可）。
 
 **原生投屏（只有按片名搜到的剧集）**：手机或电脑只当遥控器，同步照常。播放器控制栏里有 📺 按钮，网络里有能投的设备时才出现：
 
@@ -611,6 +614,7 @@ python tests/test_watch_lab_ops.py     # 一起看：同样的实验室跑操作
 python tests/test_watch_lab_tv.py      # 一起看：电视直播——两路 ffmpeg 实时假直播源经中继播放、暂停 / 继续回到直播边缘、房主换源、上游断流自动换源
 python tests/test_watch_lab_background.py # 一起看：模拟观众 / 房主的页面切到后台（hidden、定时器每分钟一次）时的同步
 python tests/test_watch_lab_pip.py     # 一起看：小窗按钮——Chrome 标准画中画进出、小窗里跟房主暂停 / 拖动、iOS webkit 接口（模拟）、不支持时不显示
+python tests/test_watch_tvs.py      # 一起看：绑定电视——配对码、令牌摘要、同名替换、上限、解绑、/device、「电视」指令
 python tests/test_app_users.py      # App 用户：邀请码、令牌摘要、兑换、作废、坏文件
 python tests/test_watch_service.py  # 一起看服务层：搜索、台名匹配、开房、「没有我想看的」（Discord 和 App 共用）
 python tests/test_watch_api.py      # App 的 /api/*：令牌、兑换限流、搜索、开房、房间信息、AASA、管理后台的 App 用户接口
