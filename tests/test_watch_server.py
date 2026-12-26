@@ -1190,6 +1190,181 @@ async def test_vod_auto_next():
         await up_client.close()
 
 
+class FakeVodSearch:
+    def __init__(self, shows):
+        self.shows, self.queries, self.fail = shows, [], None
+
+    async def search(self, query):
+        self.queries.append(query)
+        if self.fail is not None:
+            raise self.fail
+        return list(self.shows)
+
+
+def named_show(base, key, title, episodes=2, lines=("线路A",)):
+    import dataclasses
+    return dataclasses.replace(vod_show(base, lines=lines, episodes=episodes), key=key, title=title)
+
+
+async def test_room_search_and_switch():
+    from vod_search import SearchUnavailable
+    search = FakeVodSearch([])
+    up, up_client, base, rooms, server, client = await make_vod(vod_search=search)
+    try:
+        other = named_show(base, "另一部|2023", "另一部")
+        search.shows = [other]
+        room = rooms.create(1, 2, "发起人", yt())          # 不是 vod 的房间也能换片
+        rid = room.room_id
+        a, wa = await hello(client, rid, key=room.owner_key)
+        b, wb = await hello(client, rid)
+        check("welcome 带 search 开关", wa.get("search") is True)
+        got = await drain(a)
+        check("进房就收到片单（空）", any(m["type"] == "queue" and m["items"] == [] for m in got))
+        await drain(b)
+
+        await b.send_json({"type": "search", "query": "另一部"})
+        await asyncio.sleep(0.2)
+        check("没有控制权不能搜", search.queries == [] and not any(m["type"] == "search_results" for m in await drain(b)))
+
+        await a.send_json({"type": "search", "query": "  另一部 "})
+        r = await recv_type(a, "search_results")
+        check("房主搜片：结果有片名和集数", r and r["query"] == "另一部" and r["results"][0]["title"] == "另一部"
+              and r["results"][0]["episodes"] == 2 and r["results"][0]["seen"] is None and search.queries == ["另一部"])
+        await a.send_json({"type": "search", "query": "再搜"})
+        r = await recv_type(a, "search_results")
+        check("搜太快被挡", r and r.get("error") and search.queries == ["另一部"])
+
+        for bad in (1, -1, "0", True, None):
+            await a.send_json({"type": "switch_show", "index": bad})
+        await asyncio.sleep(0.2)
+        check("换片下标不对被忽略", room.version == 0)
+        await b.send_json({"type": "switch_show", "index": 0})
+        await asyncio.sleep(0.2)
+        check("观众（没搜过）换片无效", room.version == 0)
+
+        await a.send_json({"type": "switch_show", "index": 0})
+        s1, s2 = await recv_type(a, "state"), await recv_type(b, "state")
+        n = await recv_type(b, "notice")
+        check("房主换片 → 所有人切到新片第 1 集、暂停、房间号不变",
+              s1 and s2 and s2["video"]["source"] == "vod" and s2["video"]["show_title"] == "另一部"
+              and s2["video"]["episode"] == 0 and s2["playing"] is False and s2["video"]["version"] == 1
+              and rooms.get(rid) is room)
+        check("换片有提示", n and "另一部" in n["message"])
+        check("换片后播放列表已缓存", (rid, 1) in server._playlists)
+
+        server.conns  # 搜索失败给错误
+        search.fail = SearchUnavailable("资源站挂了")
+        a_conn = next(c for c in server.conns[rid] if c.viewer_id == wa["viewer_id"])
+        a_conn.searched_at = float("-inf")
+        await a.send_json({"type": "search", "query": "x"})
+        r = await recv_type(a, "search_results")
+        check("资源站挂了：结果里带原因", r and r["results"] == [] and r["error"] == "资源站挂了")
+
+        plain = ws_mod.WatchServer(RoomManager(), FakeSources(), "127.0.0.1", 0)
+        pc = TestClient(TestServer(plain.app))
+        await pc.start_server()
+        try:
+            r2 = plain.rooms.create(1, 2, "x", yt())
+            c, wc = await hello(pc, r2.room_id, key=r2.owner_key)
+            check("没配资源站：welcome 里 search 为 False", wc.get("search") is False)
+            await c.send_json({"type": "search", "query": "x"})
+            check("没配资源站：搜片被忽略", not any(m["type"] == "search_results" for m in await drain(c, 0.3)))
+        finally:
+            await pc.close()
+    finally:
+        await client.close()
+        await up_client.close()
+
+
+async def test_room_queue():
+    offset = [0.0]
+    rooms = RoomManager(clock=lambda: time.time() + offset[0])
+    search = FakeVodSearch([])
+    up, up_client, base, rooms, server, client = await make_vod(rooms, vod_search=search)
+    try:
+        show = vod_show(base)
+        nxt = named_show(base, "下一部|2023", "下一部")
+        bad = named_show(base, "坏片|2023", "坏片", lines=("线路坏",))
+        bad.lines[0].episodes[0] = type(bad.lines[0].episodes[0])("第1集", f"{base}/dead/0/index.m3u8")
+        up.dead_lines.add("dead")
+        search.shows = [bad, nxt]
+        room = await vod_room(rooms, server, show, episode=2)      # 最后一集
+        rid = room.room_id
+        a, wa = await hello(client, rid, key=room.owner_key)
+        b, wb = await hello(client, rid)
+        await drain(a)
+        await drain(b)
+        pub_b = room.members[wb["viewer_id"]].public_id
+
+        await b.send_json({"type": "search", "query": "下一部"})
+        await asyncio.sleep(0.2)
+        await b.send_json({"type": "queue_add", "index": 0})
+        await asyncio.sleep(0.2)
+        check("没控制权的人不能加片", room.queue == [])
+        await a.send_json({"type": "grant", "target": pub_b, "allowed": True})
+        await asyncio.sleep(0.1)
+        await b.send_json({"type": "search", "query": "下一部"})
+        await recv_type(b, "search_results")
+        await drain(a)
+        await b.send_json({"type": "queue_add", "index": 0})
+        await b.send_json({"type": "queue_add", "index": 1})
+        qa = await recv_type(a, "queue")
+        await b.send_json({"type": "queue_add", "index": 1})
+        e = await recv_type(b, "error")
+        check("有控制权的人加片 → 所有人收到片单", len(room.queue) == 2 and room.queue[1].show.title == "下一部"
+              and room.queue[0].by == room.members[wb["viewer_id"]].name and qa is not None)
+        check("同一部不能加两次", e and "已经在片单里" in e["message"] and len(room.queue) == 2)
+
+        bad_id, next_id = room.queue[0].item_id, room.queue[1].item_id
+        await b.send_json({"type": "queue_move", "id": next_id, "delta": -1})
+        await b.send_json({"type": "queue_remove", "id": bad_id})
+        await asyncio.sleep(0.2)
+        check("观众不能删、不能调顺序", [i.item_id for i in room.queue] == [bad_id, next_id])
+        await a.send_json({"type": "queue_move", "id": next_id, "delta": -1})
+        await asyncio.sleep(0.1)
+        check("房主调顺序", [i.item_id for i in room.queue] == [next_id, bad_id])
+        await a.send_json({"type": "queue_move", "id": next_id, "delta": -1})
+        await a.send_json({"type": "queue_move", "id": next_id, "delta": 2})
+        await asyncio.sleep(0.1)
+        check("越界、步长不对的调序被忽略", [i.item_id for i in room.queue] == [next_id, bad_id])
+        await a.send_json({"type": "queue_move", "id": next_id, "delta": 1})
+        await asyncio.sleep(0.1)
+        check("坏片排到前面", [i.item_id for i in room.queue] == [bad_id, next_id])
+
+        rooms.control(rid, wa["viewer_id"], "play", room.video.duration - 2)
+        await drain(a)
+        offset[0] += 5
+        rooms.tick()
+        await wait_until(lambda: room.version == 1)
+        got = await drain(a, 0.3)
+        s = next((m for m in got if m["type"] == "state"), None)
+        notes = [m["message"] for m in got if m["type"] == "notice"]
+        check("最后一集播完 → 跳过放不了的，接着放片单下一部第 1 集", s and s["video"]["show_title"] == "下一部"
+              and s["video"]["episode"] == 0 and s["playing"] is True and room.queue == [])
+        check("跳过和接着放都有提示", any("坏片" in t for t in notes) and any("接着放「下一部」" in t for t in notes))
+
+        await b.send_json({"type": "search", "query": "x"})
+        await asyncio.sleep(0.1)
+        b_conn = next(c for c in server.conns[rid] if c.viewer_id == wb["viewer_id"])
+        b_conn.searched_at = float("-inf")
+        await b.send_json({"type": "search", "query": "x"})
+        await recv_type(b, "search_results")
+        await b.send_json({"type": "queue_add", "index": 1})
+        await asyncio.sleep(0.1)
+        item = room.queue[0].item_id
+        await b.send_json({"type": "queue_play", "id": item})
+        await asyncio.sleep(0.3)
+        check("观众不能「现在放」", room.queue and room.video.vod.show.title == "下一部" and room.version == 1)
+        await a.send_json({"type": "queue_play", "id": item})
+        s = await recv_type(b, "state", timeout=5)
+        await asyncio.sleep(0.1)
+        check("房主「现在放」片单里的片：换过去并从片单拿掉", s and s["playing"] is False and room.queue == []
+              and room.version == 2)
+    finally:
+        await client.close()
+        await up_client.close()
+
+
 # ---------------- 管理后台 ----------------
 class FakeStats:
     def __init__(self):
@@ -1947,6 +2122,8 @@ async def main():
     await test_vod_switch_race()
     await test_vod_prepare_timeout()
     await test_vod_auto_next()
+    await test_room_search_and_switch()
+    await test_room_queue()
     await test_client_report()
     await test_health_and_stall()
     await test_admin()

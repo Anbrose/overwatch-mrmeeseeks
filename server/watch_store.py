@@ -25,8 +25,8 @@ from pathlib import Path
 from tv_channels import Candidate, Channel
 from vod_search import Episode, Line, Show
 from watch_progress import Progress
-from watch_rooms import (EMPTY_TTL_SECONDS, GRACE_SECONDS, Member, Playback, Room, RoomManager, TvInfo, Video,
-                         VodInfo)
+from watch_rooms import (EMPTY_TTL_SECONDS, GRACE_SECONDS, Member, Playback, QueueItem, Room, RoomManager, TvInfo,
+                         Video, VodInfo)
 
 log = logging.getLogger("mrmeeseeks.watch")
 
@@ -72,6 +72,7 @@ def dump_room(room: Room) -> dict:
         "empty_since": room.empty_since,
         "playback": {"playing": room.playback.playing, "position": room.playback.position, "at": room.playback.at},
         "video": _dump_video(room.video),
+        "queue": [{"show": _dump_show(i.show), "by": i.by, "id": i.item_id} for i in room.queue],
         "members": [{"viewer_id": m.viewer_id, "name": m.name, "joined_at": m.joined_at,
                      "can_control": m.can_control, "public_id": m.public_id, "online": m.connections > 0, "tv": m.tv,
                      "gone_since": m.gone_since} for m in room.members.values()],
@@ -136,6 +137,16 @@ def load_room(d: dict, clock, now: float) -> Room:
         app_user=d.get("app_user") or None, created_at=float(d.get("created_at") or now), now=clock)
     if not room.room_id or not room.owner_key:
         raise ValueError("room without id or owner key")
+    for q in d.get("queue") or []:
+        try:
+            show = _load_show(q["show"])
+        except (KeyError, TypeError, ValueError):
+            continue                                  # 片单坏一条不影响房间
+        if show.lines:
+            item = QueueItem(show, str(q.get("by") or ""))
+            if q.get("id"):
+                item.item_id = str(q["id"])
+            room.queue.append(item)
     for m in d.get("members", []):
         if m.get("online"):
             # present() 按 gone_since + GRACE_SECONDS 算，所以往后挪，凑成总共 RESTORE_GRACE_SECONDS

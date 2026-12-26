@@ -29,7 +29,7 @@
 | `server/live_watch.py` | 开播通知：手动登记的 B 站直播间（`live_sources.json`）、状态查询、开播/下播判定。不依赖 discord.py |
 | `server/patchnotes.py` | 官方补丁说明：抓取 overwatch.blizzard.com 的当月和上月补丁页，解析成整篇文本 + 按英雄分组的改动 |
 | `server/patch_feed.py` | 补丁推送：`PatchFeed` 定时检查、用 `PatchSummarizer`（Claude）写摘要并发到频道；也给英雄问答提供最近的官方补丁 |
-| `server/watch_rooms.py` | 一起看房间：状态（播放/暂停/位置）、观众、控制权限、房主交接、过期；不依赖网络和 Discord。房主交接：自动交给最早进来的人，电视（网页 hello 里报 `tv`）排最后；自动交出去的（`host_auto`）在房主链接的主人（`owner_viewer_id`，断线超过宽限期也认得）回来、或有非电视的人进来顶替电视时让出；亲手交出去的不抢回 |
+| `server/watch_rooms.py` | 一起看房间：状态（播放/暂停/位置）、观众、控制权限、房主交接、过期；不依赖网络和 Discord。房主交接：自动交给最早进来的人，电视（网页 hello 里报 `tv`）排最后；自动交出去的（`host_auto`）在房主链接的主人（`owner_viewer_id`，断线超过宽限期也认得）回来、或有非电视的人进来顶替电视时让出；亲手交出去的不抢回。片单（`Room.queue`，最多 `QUEUE_MAX` 部）：有控制权的人加，房主删、调序 |
 | `server/watch_sources.py` | 一起看视频源：解析 B 站 / YouTube 链接，取 B 站 DASH 流地址（buvid3、WBI 签名）和 YouTube 信息 |
 | `server/vod_search.py` | 一起看按片名搜索：解析 `WATCH_VOD_SOURCES`，并发查询采集接口（`?ac=detail&wd=`），只留 https 的 `.m3u8` 片源，多个接口按「片名+年份」合并、按贴近程度排序，最多 10 条 |
 | `server/vod_playlist.py` | 一起看 vod 播放列表：取 m3u8（master 跟进一层最高码率）、改写成全绝对 https 地址（密钥地址改成本服务器的 `key{n}`，原地址记在 `Playlist.keys`，`fetch_key` 取）、去掉片中插入的广告、试播探测（带 Origin 的 Range 请求，m3u8 和片段的跳转链也只认 https）、按线路找第一条能播的；`WatchServer.prepare_vod` 给整个过程加 45 秒总时限（`VOD_PREPARE_TIMEOUT`），超时按「这一集暂时没有能播的片源」处理 |
@@ -39,7 +39,7 @@
 | `server/tv_channels.py` | 一起看电视直播的频道表：解析 `WATCH_TV_LISTS` 里的 m3u 列表（BOM、CRLF、`#EXTVLCOPT` 都能处理）、名称归一化和别名、把查询匹配到频道（完全匹配 / 最多 5 个包含匹配）、启动时和每 6 小时重新下载并探测（并发 16、单次 8 秒）、落盘到 `STATE_DIR/tv_channels.json`（坏文件按空表处理） |
 | `server/tv_stream.py` | 一起看电视直播的流处理：跟进主列表、只选 H.264 且不超过 8 Mbps 的最高清晰度、从 TS 的 PMT 识别 H.265、探测一条地址能不能播（最新分片至少 1 KB） |
 | `server/tv_relay.py` | 一起看电视直播的中继：每个 (房间, 版本) 一个 `LiveStream`，把上游媒体列表改写成只含本站 `/tv/...` 路径的列表（1 秒内的请求合并），按编号转发分片（缓存 12 个、单个上限 20 MB），判定断流（10 秒没有列表、10 秒没有新分片——序号和最后一个分片地址都不变——或连续 3 个分片失败） |
-| `server/watch_server.py` | 一起看 HTTP / WebSocket 服务（aiohttp）：首页（输房间号进房）、房间页、静态文件、同步协议、B 站转流和 MPD、vod 播放列表（带 CORS，给 Chromecast 接收端）、电视直播中继和自动换源（`prepare_tv`）、管理后台（`/admin`，密钥 + 密码登录、房间快照、资源用量）、地区限制的拦截点 |
+| `server/watch_server.py` | 一起看 HTTP / WebSocket 服务（aiohttp）：首页（输房间号进房）、房间页、静态文件、同步协议、B 站转流和 MPD、vod 播放列表（带 CORS，给 Chromecast 接收端）、电视直播中继和自动换源（`prepare_tv`）、房间里搜片换片和片单（`search` / `switch_show` / `queue_*` 消息，最后一集播完 `_auto_queue` 接片单第一部）、管理后台（`/admin`，密钥 + 密码登录、房间快照、资源用量）、地区限制的拦截点 |
 | `server/watch_service.py` | 一起看服务层：搜索（影视 + 台名）、台名匹配、建 vod / 电视 / 链接房间、「没有我想看的」记录。Discord bot 和 App 的 `/api/*` 调同一个 `WatchService`；`Creator.app_user` 非空表示 App 开的房间。不依赖 Discord |
 | `server/watch_tvs.py` | 绑定的电视（`STATE_DIR/watch_tvs.json`）：电视首页轮询 `/device` 拿 4 位配对码（内存里，10 分钟换新），Discord `@mrmeeseeks 电视 <码>` 绑给发消息的人；设备令牌由服务器发、存电视 localStorage，这里只存 SHA-256 摘要；每人最多 10 台、可起名、同名替换、解绑 |
 | `server/app_users.py` | App 用户存储（`STATE_DIR/watch_app_users.json`）：管理后台发 8 位邀请码（7 天有效、一次性），App 用邀请码换令牌；令牌和邀请码只存 SHA-256 摘要；每人一个有效令牌；可作废；Discord 关联可选：关联的用户进度按频道、求片按 Discord 用户 ID 与 Discord 共用，没关联的按 `app:<id>` 单独记（房主找回对两者都开放） |

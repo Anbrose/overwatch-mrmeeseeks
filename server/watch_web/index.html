@@ -47,11 +47,15 @@
           <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01"/></svg>
           <span id="ep-btn-label">选集</span>
         </button>
-        <button id="perm-btn" class="gbtn glass pop" type="button" hidden aria-expanded="false" aria-controls="perm-panel">
+        <button id="queue-btn" class="gbtn glass pop" type="button" hidden aria-expanded="false" aria-controls="queue-panel">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h12M3 12h12M3 18h7M17 14v7M13.5 17.5h7"/></svg>
+          <span id="queue-btn-label">片单</span>
+        </button>
+        <button id="perm-btn" class="gbtn glass pop" type="button" hidden aria-expanded="false" aria-controls="perm-panel" aria-label="权限" title="权限">
           <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 19a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM10.8 12.2L20 3M17 6l3 3M14 9l2 2"/></svg>
           <span>权限</span>
         </button>
-        <button id="bs-btn" class="gbtn glass pop" type="button" hidden>
+        <button id="bs-btn" class="gbtn glass pop" type="button" hidden aria-label="在电视上看" title="在电视上看">
           <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18v12H3zM8 21h8M12 17v4"/></svg>
           <span>在电视上看</span>
         </button>
@@ -123,6 +127,22 @@
             <button id="tv-next" class="line-btn" type="button">换一个源</button>
           </div>
         </div>
+      </aside>
+
+      <!-- 片单：有控制权的人搜片、加片；房主还能直接换片、删、调顺序 -->
+      <aside id="queue-panel" class="panel glass-card pop" hidden>
+        <form id="q-form" class="q-form" hidden>
+          <div class="panel-head">换片 / 加片</div>
+          <div class="q-search">
+            <input id="q-input" class="q-input" type="search" maxlength="50" placeholder="搜片名" enterkeyhint="search" autocomplete="off" aria-label="搜片名">
+            <button id="q-go" class="line-btn" type="submit">搜索</button>
+          </div>
+          <div id="q-status" class="q-hint" hidden></div>
+          <ul id="q-results" class="q-list"></ul>
+        </form>
+        <div class="panel-head">片单</div>
+        <ul id="q-items" class="q-list"></ul>
+        <p id="q-empty" class="q-hint">片单是空的。当前这部最后一集播完，会接着放片单里的第一部。</p>
       </aside>
 
       <aside id="perm-panel" class="panel glass-card pop" hidden>

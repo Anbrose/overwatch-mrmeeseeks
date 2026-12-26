@@ -291,6 +291,10 @@ button:disabled { cursor: not-allowed; }
   --pop-from: scale(.9);
 }
 .gbtn[aria-expanded="true"] { color: var(--ink); text-shadow: none; }
+/* 侧边面板开着时画面变窄：权限、在电视上看只留图标，免得盖住左上角的房间号 */
+@media (min-width: 721px) {
+  .row.side-open #perm-btn > span, .row.side-open #bs-btn > span { display: none; }
+}
 .gbtn[aria-expanded="true"]::before { opacity: .94; }
 
 /* ---- 侧边面板：选集 / 权限 ---- */
@@ -387,6 +391,28 @@ button:disabled { cursor: not-allowed; }
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .members .empty { color: var(--text-2); }
+
+/* ---- 片单 ---- */
+.q-form { margin-bottom: 22px; }
+.q-search { display: flex; gap: 8px; }
+.q-input {
+  flex: 1; min-width: 0; height: 44px; padding: 0 16px;
+  border-radius: 22px; border: 1px solid rgba(255, 255, 255, .34);
+  background: rgba(0, 0, 0, .22); outline: none;
+}
+.q-input:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+.q-hint { margin: 10px 0 0; color: var(--text-2); font-size: 13px; }
+.q-list { list-style: none; margin: 8px 0 0; padding: 0; }
+.q-list li {
+  display: flex; align-items: center; gap: 8px; padding: 8px 0;
+  border-top: 1px solid rgba(255, 255, 255, .12);
+}
+.q-list li:first-child { border-top: 0; }
+.q-text { flex: 1; min-width: 0; }
+.q-title { display: block; font-size: 15px; overflow-wrap: anywhere; }
+.q-meta { display: block; font-size: 12px; color: var(--text-2); }
+.q-list .line-btn { height: 36px; padding: 0 12px; font-size: 13px; }
+.q-list .q-icon { width: 36px; padding: 0; }
 
 .dot {
   display: inline-block; width: 8px; height: 8px; border-radius: 50%;

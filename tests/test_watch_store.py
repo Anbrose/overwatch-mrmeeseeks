@@ -93,6 +93,15 @@ def test_roundtrip():
     check("旧存档没有这两项：默认不是电视、不是自动", not load_room(saved, lambda: now[0], now[0]).host_auto
           and not any(x.tv for x in load_room(saved, lambda: now[0], now[0]).members.values()))
 
+    m.queue_add(r.room_id, host.viewer_id, mkshow())
+    q = r.queue[0]
+    d = json.loads(json.dumps(dump_room(r)))
+    d["queue"].append({"show": {"title": "坏的"}, "by": "x"})
+    qb = load_room(d, lambda: now[0], now[0])
+    check("片单原样（片、谁加的、id），坏的一条丢掉", len(qb.queue) == 1 and qb.queue[0].show == q.show
+          and qb.queue[0].by == q.by and qb.queue[0].item_id == q.item_id)
+    check("旧存档没有片单：空", load_room(saved, lambda: now[0], now[0]).queue == [])
+
     tv = m.create(8, 43, "小红", mktv())
     tb = load_room(json.loads(json.dumps(dump_room(tv))), lambda: now[0], now[0])
     t = tb.video.tv

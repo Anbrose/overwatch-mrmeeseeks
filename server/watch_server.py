@@ -84,10 +84,10 @@ from live_watch import USER_AGENT
 from sysstats import SystemStats
 from tv_channels import Candidate, Channel
 from vod_playlist import NO_PLAYABLE, Playlist, PlaylistError, fetch_key, fetch_playlist, find_playable
-from vod_search import Show
-from watch_progress import ProgressRecorder, resume_line, resume_target
+from vod_search import SearchUnavailable, Show, VodSearch
+from watch_progress import ProgressRecorder, resume_line, resume_target, seen_text
 from watch_requests import KIND_LABEL, RequestStore
-from watch_rooms import Room, RoomManager, TvInfo, Video, VodInfo, tv_video, vod_video
+from watch_rooms import QUEUE_MAX, Room, RoomManager, TvInfo, Video, VodInfo, tv_video, vod_video
 from watch_sources import BILI_REFERER, DashStreams, Sources, VideoUnavailable
 
 log = logging.getLogger(__name__)
@@ -148,6 +148,14 @@ HOST_CHANGED = "房主现在是「{name}」"
 HOST_RETURNED = "房主回来了"
 NO_TV_SOURCE = "这个台暂时没有能播的源"
 TV_SWITCHED = "已切换片源"
+SEARCH_RESULTS_MAX = 12      # 房间里搜片：最多给几条结果
+SEARCH_MIN_INTERVAL = 2.0    # 同一个连接两次搜片至少隔几秒
+SEARCH_MAX_LEN = 50
+QUEUE_ADD_MSG = {"ok": "已加入片单：「{title}」", "dup": "「{title}」已经在片单里了",
+                 "full": "片单满了（最多 {limit} 部）", "denied": "只有能控制播放的人才能加片"}
+SWITCHED_SHOW = "换片：「{title}」"
+QUEUE_NEXT = "片单：接着放「{title}」"
+QUEUE_SKIPPED = "片单里的「{title}」没找到能播的线路，跳过了"
 TV_PREPARE_TIMEOUT = 20.0    # 开一个台（依次探测候选源）的总时限（秒）
 STALL_COOLDOWN = 15.0        # tv_stall 引起的换源：每个房间至少隔这么久（秒）
 TV_HEADERS = {"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"}
@@ -247,6 +255,9 @@ class _Conn:
     ua: str = ""                         # 浏览器 User-Agent，只在失败回报的日志里用
     health: str = ""                     # 网页自报的网络状况：green / yellow / red，空是还没报
     health_note: str = ""                # 一句话说明（卡顿次数、落后秒数），只给人看
+    results: list = field(default_factory=list)   # 这个连接上次搜片的结果（Show），按下标选
+    searching: asyncio.Task | None = None
+    searched_at: float = float("-inf")    # 上次搜片的时刻（monotonic）
 
     def push(self, msg: dict | None) -> None:
         try:
@@ -271,7 +282,7 @@ class WatchServer:
                  channel_name: Callable[[int], str | None] | None = None,
                  geo: GeoDB | None = None, blocks: BlockLog | None = None, admin_password: str | None = None,
                  room_store=None, app_users: AppUserStore | None = None,
-                 tv_devices: TvDeviceStore | None = None):
+                 tv_devices: TvDeviceStore | None = None, vod_search: VodSearch | None = None):
         """origin = WATCH_PUBLIC_URL（探测片段跨域用）；recorder 自己注册监听，这里只定时调 tick()。
         allow_http 仅供测试（连本地 http 假上游），生产不要传；vod_prepare_timeout 测试里调小。
         tv_session_factory / ip_allowed 仅供测试放行 127.0.0.1，生产用默认（只连公网地址）。
@@ -279,7 +290,9 @@ class WatchServer:
         requests、stats、channel_name 只给管理后台用。
         geo 为 None 时不限制地区；blocks 记被拦的 IP。
         room_store（watch_store.RoomStore）：每个 tick 和关闭时存一次房间，重启后由 bot 恢复。
-        app_users（app_users.AppUserStore）：管理后台管 App 用户；/api/* 由 watch_api.setup_api 另外挂上。"""
+        app_users（app_users.AppUserStore）：管理后台管 App 用户；/api/* 由 watch_api.setup_api 另外挂上。
+        vod_search：房间里搜片（换片、片单）；None 时网页上没有搜索框。"""
+        self.vod_search = vod_search
         self.app_users = app_users
         self.tv_devices = tv_devices          # 绑定的电视（watch_tvs）；None 时 /device 404
         self.room_store = room_store
@@ -788,6 +801,17 @@ class WatchServer:
              "health": health.get(m.viewer_id, ("", ""))[0], "health_note": health.get(m.viewer_id, ("", ""))[1]}
             for m in room.present()]}
 
+    @staticmethod
+    def _queue_msg(room: Room) -> dict:
+        return {"type": "queue", "items": [
+            {"id": i.item_id, "title": i.show.title, "year": i.show.year, "episodes": i.show.episode_count,
+             "by": i.by} for i in room.queue]}
+
+    def _notice(self, room_id: str, message: str) -> None:
+        msg = {"type": "notice", "message": message}
+        for c in self.conns.get(room_id, ()):
+            c.push(msg)
+
     def _send_you(self, room: Room, conn: _Conn, force: bool = False) -> None:
         you = self._you(room, conn.viewer_id)
         if force or you != conn.last_you:
@@ -816,6 +840,10 @@ class WatchServer:
             self._send_members(room)
         elif kind == "members":
             self._send_members(room)
+        elif kind == "queue":
+            msg = self._queue_msg(room)
+            for c in conns:
+                c.push(msg)
         elif kind == "closed":
             for c in conns:
                 c.push({"type": "ended"})
@@ -909,9 +937,10 @@ class WatchServer:
             is_host, can_control = self._you(room, member.viewer_id)
             conn.last_you = (is_host, can_control)
             conn.push({"type": "welcome", "viewer_id": member.viewer_id, "name": member.name,
-                       "is_host": is_host, "can_control": can_control})
+                       "is_host": is_host, "can_control": can_control, "search": self.vod_search is not None})
             conn.push(self._state_msg(room))
             conn.push(self._members_msg(room))
+            conn.push(self._queue_msg(room))
             if (was_owner and room.owner_viewer_id == member.viewer_id
                     and prev_host is not None and prev_host != member.viewer_id and room.host_id == member.viewer_id):
                 back = {"type": "notice", "message": HOST_RETURNED}     # 创建者回来，拿回自动交出去的房主
@@ -929,6 +958,8 @@ class WatchServer:
                     self.conns.pop(room_id, None)
             if conn.busy is not None:
                 conn.busy.cancel()
+            if conn.searching is not None:
+                conn.searching.cancel()
             conn.push(None)
             self.rooms.disconnect(room_id, member.viewer_id)
             if conn.writer is not None:
@@ -983,6 +1014,8 @@ class WatchServer:
             self._handle_vod(conn, kind, data)
         elif kind in ("tv_next", "tv_stall"):
             self._handle_tv(conn, kind, data)
+        elif kind in ("search", "switch_show", "queue_add", "queue_remove", "queue_move", "queue_play"):
+            self._handle_queue(conn, kind, data)
         elif kind == "report":
             self._report(conn, data)
         elif kind == "health":
@@ -1069,6 +1102,102 @@ class WatchServer:
                     and _finite(snap.position)):
                 self._start_busy(conn, self._vod_switch(conn, kind))
 
+    # ---------------- 换片、片单 ----------------
+    def _handle_queue(self, conn: _Conn, kind: str, data: dict) -> None:
+        room = self.rooms.get(conn.room_id)
+        if room is None:
+            return
+        rid, vid = conn.room_id, conn.viewer_id
+        is_host, can_control = self._you(room, vid)
+        if kind == "search":
+            query = data.get("query")
+            if not (can_control and self.vod_search is not None and isinstance(query, str)):
+                return
+            query = query.strip()[:SEARCH_MAX_LEN]
+            now = time.monotonic()
+            if not query or (conn.searching is not None and not conn.searching.done()):
+                return
+            if now - conn.searched_at < SEARCH_MIN_INTERVAL:
+                conn.push({"type": "search_results", "query": query, "results": [], "error": "搜得太快了，稍等一下"})
+                return
+            conn.searched_at = now
+            conn.searching = asyncio.get_running_loop().create_task(self._search(conn, query))
+        elif kind in ("switch_show", "queue_add"):
+            index = data.get("index")
+            if type(index) is not int or not 0 <= index < len(conn.results):
+                return
+            show = conn.results[index]
+            if kind == "switch_show":
+                if is_host:
+                    self._start_busy(conn, self._show_switch(conn, show))
+                return
+            status = self.rooms.queue_add(rid, vid, show)
+            text = QUEUE_ADD_MSG[status].format(title=show.title, limit=QUEUE_MAX)
+            conn.push({"type": "notice" if status == "ok" else "error", "message": text})
+        else:
+            item_id = data.get("id")
+            if not isinstance(item_id, str):
+                return
+            if kind == "queue_remove":
+                self.rooms.queue_remove(rid, vid, item_id)
+            elif kind == "queue_move":
+                delta = data.get("delta")
+                if type(delta) is int:
+                    self.rooms.queue_move(rid, vid, item_id, delta)
+            elif is_host:
+                item = self.rooms.queue_item(rid, item_id)
+                if item is not None:
+                    self._start_busy(conn, self._show_switch(conn, item.show, item_id))
+
+    async def _search(self, conn: _Conn, query: str) -> None:
+        try:
+            shows = (await self.vod_search.search(query))[:SEARCH_RESULTS_MAX]
+        except SearchUnavailable as e:
+            conn.push({"type": "search_results", "query": query, "results": [], "error": e.message})
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("watch room search failed")
+            conn.push({"type": "search_results", "query": query, "results": [], "error": "搜索失败，请稍后再试"})
+            return
+        room = self.rooms.get(conn.room_id)
+        store = self.recorder.store if self.recorder is not None else None
+        conn.results = list(shows)
+        results = []
+        for s in shows:
+            p = store.get(room.progress_scope(), s.key) if store is not None and room is not None else None
+            results.append({"title": s.title, "year": s.year, "type_name": s.type_name,
+                            "episodes": s.episode_count, "seen": seen_text(p) if p is not None else None})
+        conn.push({"type": "search_results", "query": query, "results": results})
+
+    def _snapshot(self, room: Room, show: Show):
+        store = self.recorder.store if self.recorder is not None else None
+        return store.get(room.progress_scope(), show.key) if store is not None else None
+
+    async def _show_switch(self, conn: _Conn, show: Show, item_id: str | None = None) -> None:
+        """房主换片（搜索结果或片单里的一部）：从第 1 集开始、暂停；这里看过的话带上续看快照。"""
+        rid, vid = conn.room_id, conn.viewer_id
+        try:
+            room = self.rooms.get(rid)
+            if room is None:
+                return
+            video, playlist = await self.prepare_vod(show, 0, show.start_line(), self._snapshot(room, show))
+            room = self.rooms.get(rid)
+            if room is None or not self.rooms.change_video(rid, vid, video):
+                return
+            self.attach_playlist(room, playlist)
+            if item_id is not None:
+                self.rooms.queue_take(rid, item_id)
+            self._notice(rid, SWITCHED_SHOW.format(title=show.title))
+        except PlaylistError as e:
+            conn.push({"type": "error", "message": e.message, "detail": e.detail})
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("watch show switch failed")
+            conn.push({"type": "error", "message": "换片失败，请稍后再试"})
+
     # ---------------- vod ----------------
     async def prepare_vod(self, show: Show, episode: int, start_line: int = 0,
                           resume: object | None = None, ref_line: int | None = None) -> tuple[Video, Playlist]:
@@ -1138,16 +1267,21 @@ class WatchServer:
             conn.push({"type": "error", "message": "换视频失败，请稍后再试"})
 
     def _start_auto_next(self, room: Room) -> None:
-        """rooms 的同步回调里调用：记下当前版本号，后台准备下一集。"""
+        """rooms 的同步回调里调用：记下当前版本号，后台准备下一集；已经是最后一集就接着放片单。"""
         info = room.video.vod
-        if info is None or info.episode + 1 >= info.show.episode_total(info.line):
+        if info is None:
+            return
+        last = info.episode + 1 >= info.show.episode_total(info.line)
+        if last and not room.queue:
             return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             log.warning("watch auto-next skipped: no running event loop (room=%s)", room.room_id)
             return
-        task = loop.create_task(self._auto_next(room.room_id, room.version, info))
+        coro = (self._auto_queue(room.room_id, room.version) if last
+                else self._auto_next(room.room_id, room.version, info))
+        task = loop.create_task(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
@@ -1165,6 +1299,33 @@ class WatchServer:
         room = self.rooms.get(room_id)
         if room is not None and self.rooms.advance(room_id, expected_version, video):
             self.attach_playlist(room, playlist)
+
+    async def _auto_queue(self, room_id: str, expected_version: int) -> None:
+        """片单接力：依次试片单里的片，第一部能播的从第 1 集开始放；放不了的跳过并拿掉。"""
+        while True:
+            room = self.rooms.get(room_id)
+            if room is None or room.version != expected_version or not room.queue:
+                return
+            item = room.queue[0]
+            try:
+                video, playlist = await self.prepare_vod(item.show, 0, item.show.start_line(),
+                                                         self._snapshot(room, item.show))
+            except PlaylistError as e:
+                log.info("watch queue: no playable source for %r (room=%s): %s", item.show.title, room_id, e.detail)
+                if self.rooms.queue_take(room_id, item.item_id):
+                    self._notice(room_id, QUEUE_SKIPPED.format(title=item.show.title))
+                continue
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("watch queue auto-play failed (room=%s)", room_id)
+                return
+            room = self.rooms.get(room_id)
+            if room is not None and self.rooms.advance(room_id, expected_version, video):
+                self.attach_playlist(room, playlist)
+                self.rooms.queue_take(room_id, item.item_id)
+                self._notice(room_id, QUEUE_NEXT.format(title=item.show.title))
+            return
 
     async def _vod_lookup(self, request: web.Request) -> tuple[Room, int, Playlist]:
         """/vod/{room}/{version}/… 共用：房间必须存在、是 vod、版本是当前版本；播放列表没缓存就取一次。

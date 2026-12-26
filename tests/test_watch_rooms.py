@@ -558,6 +558,38 @@ def test_tv_first_in_room():
     check("TV made host by hand keeps it", r.host_id == tv.viewer_id)
 
 
+def test_queue():
+    m, r = mk()
+    rid = r.room_id
+    host = m.connect(rid, None, r.owner_key)
+    guest = m.connect(rid, None, None)
+    a, b = mkshow(title="甲"), mkshow(title="乙")
+    b.key = "k2"
+    check("queue: viewer without control can't add", m.queue_add(rid, guest.viewer_id, a) == "denied" and not r.queue)
+    events.clear()
+    check("queue: host adds", m.queue_add(rid, host.viewer_id, a) == "ok" and r.queue[0].by == host.name)
+    check("queue: change notified as 'queue'", ("queue", rid) in events)
+    m.set_permission(rid, host.viewer_id, guest.public_id, True)
+    check("queue: controller adds", m.queue_add(rid, guest.viewer_id, b) == "ok" and r.queue[1].by == guest.name)
+    check("queue: same show twice refused", m.queue_add(rid, guest.viewer_id, mkshow(title="甲")) == "dup")
+    ia, ib = r.queue[0].item_id, r.queue[1].item_id
+    check("queue: controller can't remove or move", not m.queue_remove(rid, guest.viewer_id, ia)
+          and not m.queue_move(rid, guest.viewer_id, ib, -1) and [i.item_id for i in r.queue] == [ia, ib])
+    check("queue: host moves up", m.queue_move(rid, host.viewer_id, ib, -1) and [i.item_id for i in r.queue] == [ib, ia])
+    check("queue: moves past the ends refused", not m.queue_move(rid, host.viewer_id, ib, -1)
+          and not m.queue_move(rid, host.viewer_id, ia, 1) and not m.queue_move(rid, host.viewer_id, ia, -2))
+    check("queue: host removes", m.queue_remove(rid, host.viewer_id, ib) and [i.item_id for i in r.queue] == [ia])
+    check("queue: unknown id", not m.queue_remove(rid, host.viewer_id, "nope") and not m.queue_take(rid, "nope"))
+    check("queue: take (no permission check)", m.queue_take(rid, ia) and r.queue == [])
+    for n in range(wr.QUEUE_MAX):
+        s = mkshow(title=f"片{n}")
+        s.key = f"q{n}"
+        m.queue_add(rid, host.viewer_id, s)
+    extra = mkshow(title="多一部")
+    extra.key = "extra"
+    check("queue: capped at QUEUE_MAX", len(r.queue) == wr.QUEUE_MAX and m.queue_add(rid, host.viewer_id, extra) == "full")
+
+
 if __name__ == "__main__":
     import logging
     logging.disable(logging.CRITICAL)
@@ -587,6 +619,7 @@ if __name__ == "__main__":
     test_app_room_reclaim_twice()
     test_progress_scope()
     test_unlinked_room_reclaim()
+    test_queue()
     test_discord_room_key_once()
     test_owner_returns_only_auto_host()
     test_tv_is_last_resort_host()

@@ -400,7 +400,7 @@ class WatchUI:
         return task
 
     def on_change(self, room: Room, kind: str) -> None:
-        if room.message_id is None or kind == "permissions":   # 还没发卡片 / 卡片上不显示控制权
+        if room.message_id is None or kind in ("permissions", "queue"):   # 还没发卡片 / 卡片上不显示控制权、片单
             return
         rid = room.room_id
         if kind == "closed":

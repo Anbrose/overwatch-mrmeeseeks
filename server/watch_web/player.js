@@ -83,6 +83,9 @@
     epBtn: $("ep-btn"), epLabel: $("ep-btn-label"), epPanel: $("ep-panel"), bigPlay: $("big-play"),
     status: $("status"), roomCode: $("room-code"), shield: $("shield"), row: $("row"),
     dock: $("dock"), dockHide: $("dock-hide"), dockShow: $("dock-show"),
+    queueBtn: $("queue-btn"), queueLabel: $("queue-btn-label"), queuePanel: $("queue-panel"),
+    qForm: $("q-form"), qInput: $("q-input"), qGo: $("q-go"), qStatus: $("q-status"), qResults: $("q-results"),
+    qItems: $("q-items"), qEmpty: $("q-empty"),
   };
 
   // ---------------------------------------------------------------- storage
@@ -148,6 +151,10 @@
   let stallBtnMuteUntil = 0;
   let episodesShown = null;   // list + current episode last painted: scroll to the current one once
   let episodesKey = null;     // which show/episode count the episode grid was built for
+  let searchOn = false;       // the server can search shows (welcome.search)
+  let queueItems = [];        // the room's 片单 (`queue` message)
+  let searchResults = [];     // our last search (`search_results`); picked by index
+  let searching = false;
   // Live TV, reset by buildPlayer:
   let liveWasPlaying = false; // room was playing at the last live sync tick
   let liveEdgePending = false; // jump to the live edge as soon as the player knows where it is
@@ -1169,6 +1176,7 @@
     renderStageMessage();
     renderVodPanel();
     renderTvPanel();
+    renderQueue();
   }
 
   function stopPreparing() {
@@ -1179,6 +1187,7 @@
     renderStageMessage();
     renderVodPanel();
     renderTvPanel();
+    renderQueue();
   }
 
   function showStartOverlay() {
@@ -1195,16 +1204,19 @@
     ui.bigPlay.hidden = !(can && started && !room.playing);
   }
 
-  // ---- floating panels (选集 / 权限): one open at a time ----
+  // ---- floating panels (选集 / 片单 / 权限): one open at a time ----
   function setPanel(which) {
     const ep = which === "ep" && !ui.epBtn.hidden;
     const perm = which === "perm" && !ui.permBtn.hidden;
+    const queue = which === "queue" && !ui.queueBtn.hidden;
     ui.epPanel.hidden = !ep;
     ui.panel.hidden = !perm;
+    ui.queuePanel.hidden = !queue;
     ui.epBtn.setAttribute("aria-expanded", String(ep));
     ui.permBtn.setAttribute("aria-expanded", String(perm));
+    ui.queueBtn.setAttribute("aria-expanded", String(queue));
     // the player gives way: left for the side panel (wide), up for the panel below (narrow)
-    ui.row.classList.toggle("side-open", ep || perm);
+    ui.row.classList.toggle("side-open", ep || perm || queue);
     if (ep) {
       // remote users land on the current episode, not back on the button
       const cur = ui.episodes.querySelector(".ep.current") || ui.vodPanel.querySelector("button:not([disabled])");
@@ -1230,7 +1242,7 @@
     clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
       const busy = !started || ended || !room || !room.playing || seeking
-        || !ui.epPanel.hidden || !ui.panel.hidden || !overlayLayout();
+        || !ui.epPanel.hidden || !ui.panel.hidden || !ui.queuePanel.hidden || !overlayLayout();
       if (!busy) ui.stageWrap.classList.add("idle");
     }, IDLE_MS);
   }
@@ -1304,6 +1316,11 @@
     ui.epLabel.textContent = live ? "换源" : "选集";
     if (ui.permBtn.hidden && !ui.panel.hidden) setPanel(null);
     if (ui.epBtn.hidden && !ui.epPanel.hidden) setPanel(null);
+    // 片单: whoever can add (control + search) sees it; everyone else only once something is queued
+    ui.queueBtn.hidden = ended || !room || !((me.canControl && searchOn) || queueItems.length > 0);
+    ui.queueLabel.textContent = queueItems.length ? `片单 ${queueItems.length}` : "片单";
+    if (ui.queueBtn.hidden && !ui.queuePanel.hidden) setPanel(null);
+    renderQueue();
     ui.conn.hidden = connected || ended;
     ui.status.classList.toggle("offline", !connected && !ended);
     renderBigPlay();
@@ -1345,7 +1362,7 @@
   // list to it); OK/Enter presses it. With nothing focused, ←/→ seek 10 s for
   // whoever may control and OK plays/pauses. Back/Esc closes an open panel.
   // Channel ± and the media next/previous keys change episode (host only).
-  const NAV_SEL = "button, input[type=range]";
+  const NAV_SEL = "button, input[type=range], input[type=search]";
   const BACK_CODES = new Set([461, 10009]);   // LG webOS, Samsung Tizen "back"
   const SEEK_STEP = 10;
 
@@ -1412,10 +1429,16 @@
   document.addEventListener("keydown", (e) => {
     if (e.altKey || e.ctrlKey || e.metaKey) return;
     const t = e.target;
-    if (t && ((t.tagName === "INPUT" && t.type !== "range") || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+    if (t && ((t.tagName === "INPUT" && t.type !== "range") || t.tagName === "TEXTAREA" || t.isContentEditable)) {
+      // a TV remote has no other way out of the search box
+      if (t === ui.qInput && (e.key === "ArrowUp" || e.key === "ArrowDown") && moveFocus(e.key === "ArrowUp" ? "up" : "down")) {
+        e.preventDefault();
+      }
+      return;
+    }
     const back = e.key === "Escape" || e.key === "GoBack" || e.key === "BrowserBack" || BACK_CODES.has(e.keyCode);
     if (back) {
-      const open = !ui.bsPanel.hidden || !ui.epPanel.hidden || !ui.panel.hidden;
+      const open = !ui.bsPanel.hidden || !ui.epPanel.hidden || !ui.panel.hidden || !ui.queuePanel.hidden;
       ui.bsPanel.hidden = true;
       setPanel(null);
       if (open && e.key !== "Escape") e.preventDefault();   // stay on the page: only the panel closes
@@ -1597,6 +1620,128 @@
       row.el.title = m.health ? m.health_note || "" : "还不知道";
     });
   }
+
+  // ---- 片单: search a show (controllers), switch to it now (host) or queue it ----
+  function qButton(label, onClick, opts) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "line-btn" + (opts && opts.icon ? " q-icon" : "");
+    b.textContent = label;
+    if (opts && opts.aria) b.setAttribute("aria-label", opts.aria);
+    if (opts && opts.title) b.title = opts.title;
+    b.disabled = !!(opts && opts.disabled);
+    b.addEventListener("click", onClick);
+    return b;
+  }
+
+  function qRow(title, meta, buttons) {
+    const li = document.createElement("li");
+    const text = document.createElement("span");
+    text.className = "q-text";
+    const t = document.createElement("span");
+    t.className = "q-title";
+    t.textContent = title;
+    const m = document.createElement("span");
+    m.className = "q-meta";
+    m.textContent = meta;
+    text.append(t, m);
+    li.append(text, ...buttons);
+    return li;
+  }
+
+  function showMeta(x) {
+    const parts = [];
+    if (x.year) parts.push(String(x.year));
+    if (x.episodes > 1) parts.push(`${x.episodes} 集`);
+    return parts;
+  }
+
+  function switchNow(msg) {
+    if (preparing) return;
+    send(msg);
+    startPreparing();
+  }
+
+  // Rebuilt on every render; keeps focus on the same row/button so a TV remote
+  // does not get thrown back to the top of the list.
+  function keepFocus(list, build) {
+    const a = document.activeElement;
+    const rows = Array.from(list.children);
+    const row = a && list.contains(a) ? rows.indexOf(a.closest("li")) : -1;
+    const col = row >= 0 ? Array.from(rows[row].querySelectorAll("button")).indexOf(a) : -1;
+    list.textContent = "";
+    build();
+    if (row >= 0) {
+      const r = list.children[Math.min(row, list.children.length - 1)];
+      const btns = r ? r.querySelectorAll("button") : [];
+      const target = btns[Math.min(col, btns.length - 1)];
+      if (target) target.focus({ preventScroll: true });
+    }
+  }
+
+  let queueShown = null;
+  function renderQueue() {
+    const can = me.canControl && searchOn && !ended;
+    ui.qForm.hidden = !can;
+    ui.qGo.disabled = searching;
+    ui.qEmpty.hidden = queueItems.length > 0;
+    // only rebuild when something on it changed (a rebuild under the pointer can eat a click)
+    const sig = JSON.stringify([can, me.isHost, ended, preparing, searchResults, queueItems]);
+    if (sig === queueShown) return;
+    queueShown = sig;
+    keepFocus(ui.qResults, () => {
+      if (!can) return;
+      searchResults.forEach((r, i) => {
+        const meta = showMeta(r);
+        if (r.type_name) meta.push(String(r.type_name));
+        if (r.seen) meta.push(String(r.seen));
+        const btns = [qButton("加入片单", () => send({ type: "queue_add", index: i }))];
+        if (me.isHost) btns.push(qButton("现在放", () => switchNow({ type: "switch_show", index: i }), { disabled: preparing }));
+        ui.qResults.appendChild(qRow(String(r.title || ""), meta.join(" · "), btns));
+      });
+    });
+    keepFocus(ui.qItems, () => {
+      queueItems.forEach((q, i) => {
+        const meta = showMeta(q);
+        if (q.by) meta.push(`${q.by} 加的`);
+        const btns = [];
+        if (me.isHost && !ended) {
+          btns.push(qButton("现在放", () => switchNow({ type: "queue_play", id: q.id }), { disabled: preparing }));
+          btns.push(qButton("↑", () => send({ type: "queue_move", id: q.id, delta: -1 }),
+            { icon: true, aria: `${q.title} 往前`, title: "往前", disabled: i === 0 }));
+          btns.push(qButton("↓", () => send({ type: "queue_move", id: q.id, delta: 1 }),
+            { icon: true, aria: `${q.title} 往后`, title: "往后", disabled: i === queueItems.length - 1 }));
+          btns.push(qButton("✕", () => send({ type: "queue_remove", id: q.id }),
+            { icon: true, aria: `从片单删掉 ${q.title}`, title: "删掉" }));
+        }
+        ui.qItems.appendChild(qRow(`${i + 1}. ${q.title}`, meta.join(" · "), btns));
+      });
+    });
+  }
+
+  function onSearchResults(msg) {
+    searching = false;
+    searchResults = Array.isArray(msg.results) ? msg.results : [];
+    const err = msg.error ? String(msg.error) : "";
+    ui.qStatus.hidden = !(err || !searchResults.length);
+    ui.qStatus.textContent = err || `没搜到「${msg.query || ""}」`;
+    renderQueue();
+    const first = ui.qResults.querySelector("button");
+    if (first && document.activeElement === ui.qInput) first.focus({ preventScroll: true });
+  }
+
+  ui.qForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const q = ui.qInput.value.trim();
+    if (!q || searching) return;
+    searching = true;
+    ui.qStatus.hidden = false;
+    ui.qStatus.textContent = "搜索中…";
+    renderQueue();
+    send({ type: "search", query: q });
+    // the server drops a search sent while one is running; never stay stuck on 搜索中…
+    setTimeout(() => { if (searching) { searching = false; ui.qStatus.textContent = "搜索超时，再试一次"; renderQueue(); } }, 20000);
+  });
 
   // Host-only source switch for live TV, inside the 🔑 panel.
   function renderTvPanel() {
@@ -1837,6 +1982,10 @@
 
   ui.permBtn.addEventListener("click", () => setPanel(ui.panel.hidden ? "perm" : null));
   ui.epBtn.addEventListener("click", () => setPanel(ui.epPanel.hidden ? "ep" : null));
+  ui.queueBtn.addEventListener("click", () => {
+    setPanel(ui.queuePanel.hidden ? "queue" : null);
+    if (!ui.queuePanel.hidden && !ui.qForm.hidden && !searchResults.length) ui.qInput.focus({ preventScroll: true });
+  });
   ui.shield.addEventListener("click", () => setPanel(null));
 
   // ---- the control bar can be put away by hand; remembered on this device ----
@@ -1951,6 +2100,7 @@
         viewerId = msg.viewer_id;
         saveViewerId(viewerId);
         me = { name: msg.name, isHost: !!msg.is_host, canControl: !!msg.can_control };
+        searchOn = !!msg.search;
         if (hostKey && location.search) {
           const url = new URL(location.href);
           url.searchParams.delete("k");
@@ -1980,6 +2130,13 @@
         renderPeople(list);
         break;
       }
+      case "queue":
+        queueItems = Array.isArray(msg.items) ? msg.items : [];
+        renderControls();
+        break;
+      case "search_results":
+        onSearchResults(msg);
+        break;
       case "notice":
         toast(String(msg.message || ""));
         break;

@@ -4,7 +4,8 @@
 房主交接：房主不在时自动交给最早进来的人，电视（Member.tv）排在手机、电脑后面；自动交出去的房主
 （host_auto）遇到用过房主链接的人（owner_viewer_id）回来、或有手机电脑进来顶替电视时会让出来。
 房主亲手交出去的（transfer_host）不会被抢回。
-网络层通过 RoomManager.listeners 订阅状态变化（kind: members/playback/video/permissions/host/closed/finished）；
+片单（Room.queue）：有控制权的人往里加片，房主删、调顺序；当前这部播完最后一集，网络层接着放片单第一部。
+网络层通过 RoomManager.listeners 订阅状态变化（kind: members/playback/video/permissions/host/queue/closed/finished）；
 finished = 在线的 vod 房间播到结尾（只通知一次，由网络层决定要不要自动下一集）。
 """
 from __future__ import annotations
@@ -24,6 +25,7 @@ log = logging.getLogger(__name__)
 
 GRACE_SECONDS = 30        # 断线宽限（按 viewer_id，同一浏览器多个标签页算一个人）
 EMPTY_TTL_SECONDS = 600   # 空房保留时间
+QUEUE_MAX = 20            # 片单最多几部
 _ROOM_ALPHABET = "23456789abcdefghjkmnpqrstuvwxyz"
 _ROOM_ID_LEN = 6
 
@@ -95,6 +97,13 @@ class Video:
 
 
 @dataclass
+class QueueItem:
+    show: Show
+    by: str              # 谁加的（房间里的名字，只给人看）
+    item_id: str = field(default_factory=lambda: secrets.token_urlsafe(6))
+
+
+@dataclass
 class Member:
     viewer_id: str       # 凭据：只发给本人（welcome），拿着它就能以这个身份重连
     name: str
@@ -142,6 +151,7 @@ class Room:
     host_auto: bool = False               # 现在的房主是自动交接来的（不是房主链接、也不是亲手交的）
     app_user: str | None = None           # App 用户 id；Discord 开的房间为 None（App 房间的房主密钥可反复找回房主）
     created_at: float = 0.0               # 建房时间（clock），管理后台显示「开了多久」
+    queue: list[QueueItem] = field(default_factory=list)   # 片单：当前这部播完后依次放
     now: Callable[[], float] = field(default=time.time, repr=False)
 
     def progress_scope(self) -> int | str:
@@ -427,6 +437,56 @@ class RoomManager:
         if room is None or room.video.source != "tv" or room.version != expected_version:
             return False
         self._set_video(room, video, 0.0, room.playback.playing)
+        return True
+
+    # ---------------- 片单 ----------------
+    def queue_add(self, room_id, actor_id, show: Show) -> str:
+        """有控制权的人（含房主）加片。返回 ok / denied / full / dup。"""
+        room = self.get(room_id)
+        member = room.members.get(actor_id) if room else None
+        if member is None or not (member.can_control or self._is_host(room, actor_id)):
+            return "denied"
+        if any(i.show.key == show.key for i in room.queue):
+            return "dup"
+        if len(room.queue) >= QUEUE_MAX:
+            return "full"
+        room.queue.append(QueueItem(show, member.name))
+        self._notify(room, "queue")
+        return "ok"
+
+    def queue_item(self, room_id, item_id) -> QueueItem | None:
+        room = self.get(room_id)
+        return next((i for i in room.queue if i.item_id == item_id), None) if room else None
+
+    def queue_remove(self, room_id, actor_id, item_id) -> bool:
+        """房主删片。"""
+        room = self.get(room_id)
+        if room is None or not self._is_host(room, actor_id):
+            return False
+        return self.queue_take(room_id, item_id)
+
+    def queue_take(self, room_id, item_id) -> bool:
+        """不看人：片单里的片开始放了（或放不了被跳过），把它拿掉。"""
+        room = self.get(room_id)
+        item = self.queue_item(room_id, item_id)
+        if item is None:
+            return False
+        room.queue.remove(item)
+        self._notify(room, "queue")
+        return True
+
+    def queue_move(self, room_id, actor_id, item_id, delta: int) -> bool:
+        """房主调顺序：delta 为 -1（往前）或 1（往后）。"""
+        room = self.get(room_id)
+        item = self.queue_item(room_id, item_id)
+        if item is None or not self._is_host(room, actor_id) or delta not in (-1, 1):
+            return False
+        i = room.queue.index(item)
+        j = i + delta
+        if not 0 <= j < len(room.queue):
+            return False
+        room.queue[i], room.queue[j] = room.queue[j], room.queue[i]
+        self._notify(room, "queue")
         return True
 
     def set_duration(self, room_id: str, value: float) -> bool:

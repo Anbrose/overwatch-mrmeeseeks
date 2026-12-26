@@ -1458,7 +1458,7 @@ async def main() -> None:
                                    stats=SystemStats(disk_path=state_dir), geo=geo, blocks=blocks,
                                    admin_password=os.environ.get("WATCH_ADMIN_PASSWORD", "").strip() or None,
                                    room_store=RoomStore(state_dir / "watch_rooms.json", watch_rooms),
-                                   app_users=app_users, tv_devices=tv_devices)
+                                   app_users=app_users, tv_devices=tv_devices, vod_search=vod_search)
         # 部署会重启进程：把重启前的房间接回来，正在看的人连回来就能接着看
         watch_server.room_store.restore()
         watch_ui = WatchUI(watch_rooms, watch_url, CardStore(state_dir / "watch_cards.json"), requests=watch_requests)
