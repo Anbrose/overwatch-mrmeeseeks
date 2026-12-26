@@ -12,6 +12,10 @@
 - 「没有我想看的」（搜索结果下面）和「我正在寻找这一部影视资源」（没找到时）是 RequestButton（DynamicItem，
   custom_id `watch:req:<miss|want>:<片名>`，片名就在 custom_id 里，所以选单过期、bot 重启后都还能点）。谁都能点，
   记到 RequestStore（每人每天 WATCH_REQUEST_DAILY_LIMIT 次），管理后台里能看到。选单过期后这个按钮保留。
+- 约片（`约 <时间> <片名>`）复用同一个选单：PendingSearch.schedule_at 有值时，选中的影视交给 create_schedule
+  （不开房），选单消息改成约定消息，带 ScheduleButton（`watch:sched:<join|cancel>:<id>`）：「我要来」谁都能点（再点取消），
+  「取消约定」只有发起人能点。追更提醒带 FollowButton（`watch:follow:<token>`）「开房看新一集」。这两种按钮的
+  处理交给 bot（handler），重启后照样能点。
 - CardStore（STATE_DIR/watch_cards.json）记下还开着的房间卡片；房间都在内存里，重启后 bot 把这些卡片编辑成
   "已结束（服务器重启）"。
 """
@@ -54,6 +58,8 @@ REQUEST_TEMPLATE = r"watch:req:(?P<kind>miss|want):(?P<query>.{1,50})"
 REQUEST_KIND = {"miss": KIND_NOT_LISTED, "want": KIND_NO_RESULTS}
 REQUEST_LABEL = {"miss": "没有我想看的", "want": "我正在寻找这一部影视资源"}
 REQUESTS_OFF = "这个功能没有启用。"
+FOLLOW_TEMPLATE = r"watch:follow:(?P<token>[A-Za-z0-9_-]{8,32})"
+SCHEDULE_TEMPLATE = r"watch:sched:(?P<action>join|cancel):(?P<sched_id>[A-Za-z0-9_-]{6,32})"
 
 
 def fmt_time(seconds: float) -> str:
@@ -138,6 +144,7 @@ class PendingSearch:
     done: bool = False
     channels: list[Channel] = field(default_factory=list)    # 部分匹配的电视台，选项值 tv<i>
     interaction: discord.Interaction | None = None   # 发起人选中选项的那次交互：用它 ephemeral 回房主链接
+    schedule_at: float | None = None     # 约片：选中的不开房，约在这个时刻（epoch 秒）
 
 
 def option_label(show: Show) -> str:
@@ -198,6 +205,64 @@ class RequestButton(discord.ui.DynamicItem[discord.ui.Button], template=REQUEST_
             await interaction.response.send_message(NOT_ENABLED, ephemeral=True)
             return
         await RequestButton.handler.on_request(interaction, REQUEST_KIND[self.kind], self.query)
+
+
+class FollowButton(discord.ui.DynamicItem[discord.ui.Button], template=FOLLOW_TEMPLATE):
+    """追更提醒上的「开房看新一集」：谁都能点，开房的人当房主。"""
+    handler = None      # bot：on_follow(interaction, token)
+
+    def __init__(self, token: str):
+        super().__init__(discord.ui.Button(label="开房看新一集", custom_id=f"watch:follow:{token}",
+                                           style=discord.ButtonStyle.primary, emoji="▶️"))
+        self.token = token
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button,
+                             match: re.Match[str]) -> "FollowButton":
+        return cls(match["token"])
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if FollowButton.handler is None:
+            await interaction.response.send_message(NOT_ENABLED, ephemeral=True)
+            return
+        await FollowButton.handler.on_follow(interaction, self.token)
+
+
+class ScheduleButton(discord.ui.DynamicItem[discord.ui.Button], template=SCHEDULE_TEMPLATE):
+    """约定消息上的「我要来」（谁都能点，再点取消报名）/「取消约定」（只有发起人）。"""
+    handler = None      # bot：on_schedule(interaction, action, sched_id)
+
+    def __init__(self, action: str, sched_id: str):
+        join = action == "join"
+        super().__init__(discord.ui.Button(label="我要来" if join else "取消约定",
+                                           custom_id=f"watch:sched:{action}:{sched_id}",
+                                           style=discord.ButtonStyle.success if join else discord.ButtonStyle.secondary,
+                                           emoji="🙋" if join else None))
+        self.action, self.sched_id = action, sched_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button,
+                             match: re.Match[str]) -> "ScheduleButton":
+        return cls(match["action"], match["sched_id"])
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if ScheduleButton.handler is None:
+            await interaction.response.send_message(NOT_ENABLED, ephemeral=True)
+            return
+        await ScheduleButton.handler.on_schedule(interaction, self.action, self.sched_id)
+
+
+def build_follow_view(token: str) -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+    view.add_item(FollowButton(token))
+    return view
+
+
+def build_schedule_view(sched_id: str) -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+    view.add_item(ScheduleButton("join", sched_id))
+    view.add_item(ScheduleButton("cancel", sched_id))
+    return view
 
 
 def build_miss_view(query: str) -> discord.ui.View:
@@ -304,6 +369,7 @@ class WatchUI:
         self.edit: EditFn | None = None          # bot 注入 (channel_id, message_id, text, view)
         self.create_vod_room: Callable[[PendingSearch, int], Awaitable[None]] | None = None   # bot 注入
         self.create_tv_room: Callable[[PendingSearch, Channel], Awaitable[None]] | None = None   # bot 注入
+        self.create_schedule: Callable[[PendingSearch, int], Awaitable[None]] | None = None   # bot 注入（约片）
         self.pending: dict[str, PendingSearch] = {}
         self._last_edit: dict[str, float] = {}
         self._pending: dict[str, asyncio.Task] = {}
@@ -370,6 +436,13 @@ class WatchUI:
         p.done = True            # 第一个 await 之前就占位：连点只有一次生效
         p.interaction = interaction
         await interaction.response.defer()
+        if p.schedule_at is not None and not is_tv:
+            if self.create_schedule is not None:
+                try:
+                    await self.create_schedule(p, index)
+                except Exception:
+                    log.exception("Could not schedule %r", p.query)
+            return
         create = self.create_tv_room if is_tv else self.create_vod_room
         if create is None:
             return

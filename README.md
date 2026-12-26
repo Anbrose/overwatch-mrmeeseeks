@@ -323,7 +323,7 @@ journalctl -u mrmeeseeks -f      # 查看日志
 | `ANTHROPIC_API_KEY` | 否 | 空 | 留空则只识别截图，不给建议 |
 | `CLAUDE_MODEL` | 否 | `claude-sonnet-5` | 给建议用的模型；想更快可换成 `claude-haiku-4-5-20251001`。可用模型见[模型列表](https://platform.claude.com/docs/en/models/overview) |
 | `ADVISE_EFFORT` | 否 | `low` | 给建议时的思考强度（`low`/`medium`/`high`），越高越慢 |
-| `STATE_DIR` | 否 | `state/` | 标注的模板、待标注队列、许愿次数（`wishes.json`）、赛区频道绑定（`regions.json`）、直播源（`live_sources.json`）、赛事竞猜（`predictions.db`）、公告的各语言版本（`announcements/`）、一起看的进度（`watch_progress.json`）、还开着的房间（`watch_rooms.json`，部署重启后接回来）、「没有我想看的」记录（`watch_requests.json`）、被拦 IP（`watch_blocked.json`）、App 用户和令牌摘要（`watch_app_users.json`）、绑定的电视（`watch_tvs.json`）、版本更新私信的收件人（`notify_contacts.json`）和后台密钥（`watch_admin_key`）存放位置；Docker 部署时是挂载的 `/state` |
+| `STATE_DIR` | 否 | `state/` | 标注的模板、待标注队列、许愿次数（`wishes.json`）、赛区频道绑定（`regions.json`）、直播源（`live_sources.json`）、赛事竞猜（`predictions.db`）、公告的各语言版本（`announcements/`）、一起看的进度（`watch_progress.json`）、还开着的房间（`watch_rooms.json`，部署重启后接回来）、「没有我想看的」记录（`watch_requests.json`）、被拦 IP（`watch_blocked.json`）、App 用户和令牌摘要（`watch_app_users.json`）、绑定的电视（`watch_tvs.json`）、版本更新私信的收件人（`notify_contacts.json`）、追更记的集数（`watch_follow.json`）、约片（`watch_schedules.json`）和后台密钥（`watch_admin_key`）存放位置；Docker 部署时是挂载的 `/state` |
 | `WS_HOST` | 否 | `0.0.0.0` | WebSocket 监听地址；用反向代理时改为 `127.0.0.1` |
 | `WS_PORT` | 否 | `8765` | WebSocket 端口 |
 | `MIN_SNAPSHOT_INTERVAL` | 否 | `5` | 同一客户端两次分析的最短间隔（秒） |
@@ -393,6 +393,8 @@ python client\client.py --help
 | `@mrmeeseeks region <赛区>` / `region <赛区> off` / `region` | 把当前频道绑定成某个赛区的频道（需要"管理频道"权限）。该赛区的比赛预告、提醒、赛果和开播通知都发到这里。赛区名：`cn`、`asia`、`korea`、`japan`、`pacific`、`emea`、`na`、`world`（总决赛、季中赛）、`owwc`（世界杯）。不带参数列出所有绑定 |
 | `@mrmeeseeks live add <赛区> <B 站直播间链接或房间号> [名字]` / `live remove <链接或房间号>` / `live list` | 开播通知：手动登记 B 站直播间，开播时在该赛区的频道里发一条带标题和封面的消息（需要"管理消息"权限）。短号自动解析；不写名字用主播昵称 |
 | `@mrmeeseeks 继续 [片名]`（或 `continue`） | 接着这个频道上次一起看的剧：重新搜到同一部，开在上次那一集、停在上次的位置（暂停）。带片名时只找片名里含它的。见下方「按片名搜索」 |
+| `@mrmeeseeks 约 <时间> <片名>`（或 `schedule`） | 约大家一起看，时间按悉尼时间，如 `约 今晚8点 绝命毒师`。`约` 列出这里的约定。见下方「约片」 |
+| `@mrmeeseeks 追更 [关\|开 <片名>]`（或 `follow`） | 这里近 30 天一起看过的剧出了新集就提醒。见下方「追更」 |
 | `@mrmeeseeks 电视 <配对码> [名字]` / `电视` / `电视 解绑 <名字\|全部>`（或 `tv`） | 绑定电视：电视浏览器打开一起看首页显示配对码，绑定后你开的房间电视自动进去。见下方「投屏」 |
 | `@mrmeeseeks 一起看 <B 站或 YouTube 链接、片名 或 台名>`（或 `watch`） | 一起看：开一个同步观看房间，频道里发房间卡片和公开链接，带密钥的房主链接只私下发给发起人。片名会去资源站搜索，见下方「按片名搜索」；台名（如 `东方卫视`、`CCTV1`）开电视直播，见下方「电视直播」。见下方「一起看」。需要设置 `WATCH_PUBLIC_URL` |
 | `@mrmeeseeks patches here` / `patches off` / `patches status` | 补丁推送频道：每 3 小时检查一次[官方补丁说明](https://overwatch.blizzard.com/en-us/news/patch-notes/)，有新补丁就发一篇要点式摘要并附原文链接：每个改动的英雄名前有头像，下面固定分 **Basic Info / Abilities / Perks** 三项（没有改动写 None）；改动内容用英文，英雄、武器、技能、威能名写成「英文/简体中文/韩文」（例如 `Roadhog/路霸/로드호그`、`Chain Hook/链钩/사슬 갈고리`），技能名后面标出 PC 默认键位（如 `Shift`），描述里顺带提到的技能也标（来源：补丁原文 > 官方技能名 > Wiki；都没有的写进 `server/keybinds.json` 手动标注，启动日志会列出缺键位的技能），中文取自国服官网、韩文取自韩服官网的同一篇补丁，找不到的语言留空。`here` 设置后会立刻发一次最新的补丁。`here`/`off` 需要"管理频道"权限；摘要需要 `ANTHROPIC_API_KEY`，没有时只列出改动的英雄 |
@@ -416,6 +418,8 @@ python client\client.py --help
 - 一集播完会自动接下一集并开始播放；期间如果有人手动换过集，自动下一集作废。
 - 加密（AES-128）片源的密钥由服务器中转，浏览器不直接连资源站的密钥域名：有些资源站的密钥域名在部分地区连不上（实测上海的电信、联通节点直接拒绝连接），而片段域名没事。密钥取不到时画面上会写「密钥 HTTP …」或「密钥取不到…」，服务器日志里是 `watch vod key unavailable`。
 - **片单**：房间页上的「片单」按钮。有控制权的人（含房主）可以在里面搜片名，把结果「加入片单」；房主还能对结果点「现在放」，房间号不变、电视和观众都留在房间里，从第 1 集开始（看过的话照样显示「上次一起看到…」）。片单里房主可以「现在放」、↑↓ 调顺序、✕ 删掉。当前这部最后一集播完，自动接着放片单第一部（找不到能播线路的跳过）。片单最多 20 部、同一部不重复，部署重启后还在。没有控制权的人片单空时看不到按钮，有片后能看到片单但不能动。B 站、YouTube、直播房间也能用「现在放」换成剧。
+- **约片**：`@mrmeeseeks 约 <时间> <片名>`。时间按悉尼时间理解，写法如 `今晚8点`、`今晚8点半`、`明天20:30`、`周六晚上9点`、`后天下午3点`、`9pm`；只写钟点（`8点`）取最近的将来（1–6 点先看下午）。最远 7 天，最近 1 分钟以后，每个频道同时最多 5 个约定。bot 先搜片名、出选单，发起人选定后选单消息变成约定消息，带「我要来」（谁都能点，再点取消报名；发起人自动算一个）和「取消约定」（只有发起人能点）。开始前 5 分钟在频道里 @ 点了「我要来」的人；到点以发起人的名义自动开房（这里看过就开在上次那一集、停在上次的位置，没看过从第 1 集开始），房主链接私信给发起人，绑定的电视自己进房间，频道里发房间卡片再 @ 一次要来的人。到点时 bot 不在线（部署重启）的，晚了 30 分钟以内照样开房，再晚就在约定消息上写「错过了」。约定存在 `STATE_DIR/watch_schedules.json`，重启后按钮照样能点。
+- **追更**：这个频道近 30 天一起看过的剧（有进度记录的）自动追着，不用订阅。每天悉尼时间 18:00 搜一遍资源站，集数比上次查到的多就在这个频道发「🆕 某剧 更新了：第 13 集」（带名字的分段列副标题），下面有「开房看新一集」按钮：谁都能点，点的人当房主，从第一集新集开始；这一部在这个频道已经有房间了就直接给链接。第一次查只记集数、不提醒；提醒没发出去的第二天再发；集数变少（资源站换了）就重新记。`@mrmeeseeks 追更` 列出这里追着的剧，`追更 关 <片名>` 不再提醒（片名包含即可），`追更 开 <片名>` 恢复。记录在 `STATE_DIR/watch_follow.json`。
 - 同一个频道看过的剧会记下进度（存在 `STATE_DIR/watch_progress.json`，不到 30 秒的不记；房间里没人以后不再往前记）。下次在这个频道搜到同一部剧，网页上会显示「上次一起看到 第 n 集 m:ss（M月D日）」，有控制权的人点它就能跳回上次的位置。不想重新搜，就发 `@mrmeeseeks 继续`：直接开这个频道最近看的那一部，开在上次那一集、停在上次的位置；`继续 <片名>` 指定哪一部（片名包含即可）。资源站上那一部没了会提示重新搜；上次那一集下架了就从第 1 集开始。
 - 资源站由第三方提供，内容和可用性都不由 bot 控制；接口出错或返回的不是有效数据时，bot 只提示「资源站暂时无法访问，请稍后再试」。
 - 播放器下方有房间列表：每个人名字前有个点，绿是流畅、黄是最近卡过或落后一点、红是正在卡或落后很多，鼠标放上去能看到「最近 1 分钟卡顿 N 次共 M 秒，落后 K 秒」；灰点是还没报过。
@@ -628,6 +632,9 @@ python tests/test_watch_lab_tv.py      # 一起看：电视直播——两路 ff
 python tests/test_watch_lab_background.py # 一起看：模拟观众 / 房主的页面切到后台（hidden、定时器每分钟一次）时的同步
 python tests/test_watch_lab_pip.py     # 一起看：小窗按钮——Chrome 标准画中画进出、小窗里跟房主暂停 / 拖动、iOS webkit 接口（模拟）、不支持时不显示
 python tests/test_watch_lab_remote.py  # 一起看：遥控器——方向键快进快退、走到选集、长列表跟着焦点滚动、确认换集、上一集、返回键关面板、电视标记
+python tests/test_watch_schedule.py   # 一起看：约片的时间解析（悉尼时间、夏令时）、约定存盘、提醒和到点
+python tests/test_watch_follow.py     # 一起看：追更——追哪些剧、每天 18 点、新集判断、没发出去明天再发、开关
+python tests/test_watch_plans_bot.py  # 一起看：约片和追更在 bot 里的流程（选单、按钮、到点提醒和开房、开房看新一集）
 python tests/test_release_notes.py  # 版本更新私信：更新说明文件、收件人名单、每版每人只发一次、退订、从汇报频道补名单
 python tests/test_watch_tvs.py      # 一起看：绑定电视——配对码、令牌摘要、同名替换、上限、解绑、/device、「电视」指令
 python tests/test_app_users.py      # App 用户：邀请码、令牌摘要、兑换、作废、坏文件

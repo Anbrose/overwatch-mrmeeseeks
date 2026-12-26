@@ -126,11 +126,13 @@ class WatchService:
             del self._searches[token]
 
     # ---------------- 开房间 ----------------
-    async def create_vod(self, show: Show, creator: Creator) -> Room:
-        """从第 1 集开始；这个频道看过的话带上续看快照。"""
+    async def create_vod(self, show: Show, creator: Creator, line: int | None = None, episode: int = 0) -> Room:
+        """默认从第 1 集开始（追更提醒的「开房」给出新集所在的线路和集数）；这个频道看过的话带上续看快照。"""
         resume = self.progress.get(creator.progress_scope, show.key) if self.progress is not None else None
+        if line is None or not 0 <= line < len(show.lines) or not 0 <= episode < len(show.lines[line].episodes):
+            line, episode = show.start_line(), 0
         try:
-            video, playlist = await self.server.prepare_vod(show, 0, show.start_line(), resume=resume)
+            video, playlist = await self.server.prepare_vod(show, episode, line, resume=resume)
             room = self.rooms.create(creator.channel_id, creator.user_id, creator.name, video,
                                      app_user=creator.app_user)
         except PlaylistError as e:
@@ -160,6 +162,16 @@ class WatchService:
                 or next((s for s in shows if normalize_title(s.title) == title), None))
         if show is None:
             raise ServiceError("show_gone", SHOW_GONE.format(title=p.title), 404)
+        return await self._open_resumed(show, creator, p), p
+
+    async def open_show(self, show: Show, creator: Creator) -> Room:
+        """约好的片到点开房：这里看过就开在上次那一集、停在上次的位置，没看过从第 1 集开始。"""
+        p = self.progress.get(creator.progress_scope, show.key) if self.progress is not None else None
+        if p is None:
+            return await self.create_vod(show, creator)
+        return await self._open_resumed(show, creator, p)
+
+    async def _open_resumed(self, show: Show, creator: Creator, p: Progress) -> Room:
         hit = resume_target(show, show.start_line(), p)       # 找不到上次那一集（下架了）就从头放
         line, episode = hit or (show.start_line(), 0)
         try:
@@ -175,7 +187,7 @@ class WatchService:
         if video.duration is not None:
             pos = min(pos, video.duration)
         room.playback = Playback(False, max(0.0, pos), self.rooms.clock())
-        return room, p
+        return room
 
     def check_tv(self) -> None:
         """直播名额已满就抛 tv_full。探测要等一会儿，先查一次免得白等。"""

@@ -399,10 +399,13 @@ def test_bot_edit_and_setup_hook():
     b.watch_ui = ui
     b.vod_search = b.watch_server = b.progress = None
     asyncio.run(b.setup_hook())
-    check("启动时注册选单、请求按钮并设置 handler", added == [wui.PickSelect, wui.RequestButton]
+    check("启动时注册选单、请求按钮、追更和约片按钮并设置 handler",
+          added == [wui.PickSelect, wui.RequestButton, wui.FollowButton, wui.ScheduleButton]
           and wui.PickSelect.handler is ui and wui.RequestButton.handler is ui
-          and ui.create_vod_room == b._create_vod_room and ui.create_tv_room == b._create_tv_room)
-    wui.PickSelect.handler = wui.RequestButton.handler = None
+          and wui.FollowButton.handler is b and wui.ScheduleButton.handler is b
+          and ui.create_vod_room == b._create_vod_room and ui.create_tv_room == b._create_tv_room
+          and ui.create_schedule == b._create_schedule)
+    wui.PickSelect.handler = wui.RequestButton.handler = wui.FollowButton.handler = wui.ScheduleButton.handler = None
 
 
 # ---------------------------------------------------------------- 按片名搜索
