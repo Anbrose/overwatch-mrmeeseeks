@@ -39,6 +39,13 @@
 
         <div id="toast" class="toast glass-card pop" role="status" aria-live="polite" hidden></div>
 
+        <!-- 绑定的电视：主人又开了一个房间、这里还有人在看时，不自动跳，问一下 -->
+        <div id="tv-prompt" class="tv-prompt glass-card pop" role="alertdialog" aria-labelledby="tv-prompt-text" hidden>
+          <span id="tv-prompt-text" class="tv-prompt-text"></span>
+          <button id="tv-prompt-go" class="line-btn" type="button">去看</button>
+          <button id="tv-prompt-stay" class="line-btn" type="button">留在这里</button>
+        </div>
+
         <button id="start" class="start pop" type="button" hidden disabled>加载中…</button>
       </div>
 

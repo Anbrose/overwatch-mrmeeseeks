@@ -476,20 +476,21 @@ class WatchServer:
         if issued is not None:
             out["device"] = issued
         if device is not None:
-            out.update(name=device.name, owner=device.user_name, room=self._tv_target(device.user_id))
+            rooms = self._tv_rooms(device.user_id)
+            out.update(name=device.name, owner=device.user_name, room=rooms[0] if rooms else None, rooms=rooms)
         elif pending is not None:
             out.update(code=pending.code, expires_in=max(0, round(pending.expires - self.tv_devices.clock())))
         else:
             out["code"] = None      # 等配对的电视太多了，稍后再试
         return web.json_response(out, headers={"Cache-Control": "no-store"})
 
-    def _tv_target(self, user_id: int) -> dict | None:
-        """电视该去的房间：主人最新开的、还没结束的那个。"""
-        mine = [r for r in self.rooms.active() if r.creator_id == user_id]
-        if not mine:
-            return None
-        room = max(mine, key=lambda r: r.created_at)
-        return {"id": room.room_id, "title": room.video.title}
+    def _tv_rooms(self, user_id: int) -> list[dict]:
+        """主人还没结束的房间，最新开的在前。只有一个时电视自动进去；好几个时电视首页列出来让人选
+        （live：直播；people：在场的手机、电脑数，不算电视）。"""
+        mine = sorted((r for r in self.rooms.active() if r.creator_id == user_id),
+                      key=lambda r: r.created_at, reverse=True)
+        return [{"id": r.room_id, "title": r.video.title, "live": r.video.tv is not None,
+                 "people": sum(1 for m in r.present() if not m.tv)} for r in mine]
 
     async def _join(self, request: web.Request) -> web.StreamResponse:
         code = normalize_code(request.query.get("c", ""))

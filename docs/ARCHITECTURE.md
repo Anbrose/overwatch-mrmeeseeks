@@ -97,7 +97,7 @@
 | 路由 | 说明 |
 |---|---|
 | `GET /` | 首页（`join.html`，电视浏览器用）：绑定电视的配对码 / 等待开房，以及输房间号进房的表单（表单不需要 JS） |
-| `POST /device` | 绑定电视的轮询（见 `watch_tvs.py`）：`{device}` → 没绑定 `{paired: false, code, expires_in}`，绑定了 `{paired: true, name, owner, room}`（`room` 是主人最新开的、还没结束的房间 `{id, title}` 或 null）；令牌没带或不认识时多回一个新的 `device`。首页每 3 秒、电视浏览器里的房间页每 5 秒问一次：每个房间只自动进一次（localStorage `watchTvFollowed`），房间结束 5 秒后回首页 |
+| `POST /device` | 绑定电视的轮询（见 `watch_tvs.py`）：`{device}` → 没绑定 `{paired: false, code, expires_in}`，绑定了 `{paired: true, name, owner, room, rooms}`（`rooms` 是主人所有还没结束的房间 `[{id, title, live, people}]`，最新开的在前，`people` 是在场的手机、电脑数，不算电视；`room` 是其中第一个或 null）；令牌没带或不认识时多回一个新的 `device`。首页每 3 秒、电视浏览器里的房间页每 5 秒问一次：每个房间只自动进一次（localStorage `watchTvFollowed`），房间结束 5 秒后回首页。主人开着好几个房间时首页列出来让人选；电视在房间里、主人又开了新房间时，房间里还有非电视的人就只弹提示（问过的记在 `watchTvPrompted`），只剩电视就自动跳 |
 | `GET /j?c=<房间号>` | 去空格横线、转小写后，房间存在就 303 到 `/r/<id>`，否则 404 回首页并提示 |
 | `GET /r/{room_id}` | 房间页（`index.html`）；房主链接带 `?k=<密钥>`，页面连上后会把它从地址栏去掉。房间不存在返回「房间不存在或已经结束」 |
 | `GET /static/{name}` | `player.js`、`cast.js`、`style.css` 等静态文件（白名单 `STATIC_FILES`） |

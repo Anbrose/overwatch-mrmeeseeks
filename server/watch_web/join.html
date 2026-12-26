@@ -28,6 +28,10 @@
       overflow-wrap: anywhere;
     }
     .go:focus { outline: 4px solid #fff; outline-offset: 3px; }
+    .pick-head { font-size: 18px; margin: 0 0 4px; }
+    .pick .go { margin-top: 12px; text-align: left; }
+    .pick .go.live { background: #ff8a7c; }
+    .pick .meta { display: block; font-size: 15px; font-weight: 400; opacity: .75; }
     form { display: flex; gap: 10px; }
     input {
       flex: 1; min-width: 0; font: 600 28px/1 ui-monospace, Menlo, Consolas, monospace; letter-spacing: .2em;
@@ -60,6 +64,11 @@
         <p id="paired-name" class="paired-name"></p>
         <p id="wait" class="wait">等你在 Discord 里开房间，开了会自动进去</p>
         <button id="go" class="go" type="button" hidden></button>
+        <!-- 主人同时开着好几个房间：列出来让人选（最新的在最上面） -->
+        <div id="pick" class="pick" hidden>
+          <p id="pick-head" class="pick-head"></p>
+          <div id="pick-list"></div>
+        </div>
       </div>
     </section>
     <p class="manual-head">或者输入房间号</p>
@@ -82,6 +91,42 @@
     if (!window.XMLHttpRequest || !window.JSON) return;
     var hasError = !!document.querySelector(".err");
     var room = null;
+    var pickShown = "";
+
+    // 好几个房间：每个一行按钮。只有列表变了才重画，免得遥控器的焦点被打回去。
+    function showPick(rooms) {
+      var sig = JSON.stringify(rooms);
+      $("pick").hidden = false;
+      if (sig === pickShown) return;
+      var list = $("pick-list"), focused = document.activeElement, keep = -1, i;
+      for (i = 0; i < list.children.length; i++) if (list.children[i] === focused) keep = i;
+      var first = !pickShown;
+      pickShown = sig;
+      $("pick-head").textContent = "你开着 " + rooms.length + " 个房间，选一个看";
+      list.innerHTML = "";
+      for (i = 0; i < rooms.length; i++) {
+        (function (r, newest) {
+          var b = document.createElement("button");
+          b.type = "button";
+          b.className = "go" + (r.live ? " live" : "");
+          b.appendChild(document.createTextNode((r.live ? "📺 " : "") + (r.title || r.id)));
+          var meta = document.createElement("span");
+          meta.className = "meta";
+          meta.textContent = (newest ? "最新开的 · " : "") + "房间 " + r.id
+            + (r.people ? " · " + r.people + " 人在看" : "");
+          b.appendChild(meta);
+          b.addEventListener("click", function () {
+            // 记下最新的那个：选了旧房间也不会马上被拉去最新的
+            set(FOLLOWED_KEY, rooms[0].id);
+            location.href = "/r/" + encodeURIComponent(r.id);
+          });
+          list.appendChild(b);
+        })(rooms[i], i === 0);
+      }
+      var target = keep >= 0 ? list.children[Math.min(keep, list.children.length - 1)]
+        : (first && focused !== document.querySelector("input") ? list.children[0] : null);
+      if (target) target.focus();
+    }
 
     function show(r) {
       if (r.device) set(TOKEN_KEY, r.device);
@@ -96,8 +141,17 @@
         return;
       }
       $("paired-name").textContent = "已绑定：" + (r.owner || "") + "的「" + (r.name || "电视") + "」";
-      room = r.room || null;
+      var rooms = r.rooms || (r.room ? [r.room] : []);
+      room = rooms.length ? rooms[0] : null;
       var go = $("go");
+      if (rooms.length > 1) {
+        go.hidden = true;
+        $("wait").hidden = true;
+        showPick(rooms);
+        return;
+      }
+      $("pick").hidden = true;
+      pickShown = "";
       if (!room) { go.hidden = true; $("wait").hidden = false; return; }
       // 主人开了新房间：自动进去（每个房间只自动进一次，自己退出来了就不再拉回去）
       if (room.id !== get(FOLLOWED_KEY) && !hasError) {
@@ -123,6 +177,18 @@
       x.onerror = function () { setTimeout(poll, POLL_MS); };
       x.send(JSON.stringify({ device: get(TOKEN_KEY) }));
     }
+    // 遥控器：电视浏览器多半不会用方向键在按钮间移动，↑↓ 按页面顺序走（输入框里不管）
+    document.addEventListener("keydown", function (e) {
+      var k = e.key || "", code = e.keyCode;
+      var up = k === "ArrowUp" || code === 38, down = k === "ArrowDown" || code === 40;
+      if (!up && !down) return;
+      var all = document.querySelectorAll("button, input"), list = [], i;
+      for (i = 0; i < all.length; i++) if (all[i].offsetParent !== null) list.push(all[i]);
+      var at = -1;
+      for (i = 0; i < list.length; i++) if (list[i] === document.activeElement) at = i;
+      var next = list[at < 0 ? 0 : Math.max(0, Math.min(list.length - 1, at + (down ? 1 : -1)))];
+      if (next) { next.focus(); e.preventDefault(); }
+    });
     $("go").addEventListener("click", function () {
       if (room) location.href = "/r/" + encodeURIComponent(room.id);
     });

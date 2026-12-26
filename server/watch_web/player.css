@@ -540,6 +540,22 @@ button:disabled { cursor: not-allowed; }
 }
 .toast.info { border-color: rgba(255, 255, 255, .36); }
 
+/* 绑定的电视：主人又开了一个房间 */
+.tv-prompt {
+  position: absolute;
+  left: 50%;
+  top: calc(var(--gap) + 60px);
+  translate: -50% 0;
+  max-width: calc(100% - 2 * var(--gap));
+  padding: 12px 14px 12px 22px;
+  border-radius: 28px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  z-index: 6;
+}
+.tv-prompt-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+
 /* ---- 底部悬浮控制卡片 ---- */
 .dock {
   position: absolute;

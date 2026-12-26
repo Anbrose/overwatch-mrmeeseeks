@@ -117,16 +117,22 @@ def test_device_endpoint():
             check("/device 带令牌不再发新的", "device" not in body and body["paired"] is False)
             tvs.claim(body["code"], 42, "小红", "客厅")
             body = await (await client.post("/device", json={"device": token})).json()
-            check("/device 绑定了、没房间", body == {"paired": True, "name": "客厅", "owner": "小红", "room": None})
+            check("/device 绑定了、没房间", body == {"paired": True, "name": "客厅", "owner": "小红", "room": None,
+                                                 "rooms": []})
             rooms.create(1, 7, "别人", yt("别人的"))
             a = rooms.create(1, 42, "小红", yt("第一个"))
             clock.t += 10
             b = rooms.create(1, 42, "小红", yt("第二个"))
+            rooms.connect(a.room_id, None, None)
+            rooms.connect(a.room_id, None, None, tv=True)
             body = await (await client.post("/device", json={"device": token})).json()
-            check("/device 给主人最新开的房间", body["room"] == {"id": b.room_id, "title": "第二个"})
+            check("/device 给主人最新开的房间", body["room"]["id"] == b.room_id and body["room"]["title"] == "第二个")
+            check("/device 列出主人所有还开着的房间（最新的在前，不含别人的），带在场人数（不算电视）",
+                  [(x["id"], x["title"], x["live"], x["people"]) for x in body["rooms"]]
+                  == [(b.room_id, "第二个", False, 0), (a.room_id, "第一个", False, 1)])
             rooms.close(b.room_id, "test")
             body = await (await client.post("/device", json={"device": token})).json()
-            check("/device 最新的结束了就给还开着的", body["room"]["id"] == a.room_id)
+            check("/device 最新的结束了就给还开着的", body["room"]["id"] == a.room_id and len(body["rooms"]) == 1)
             r = await client.get("/")
             html = await r.text()
             check("首页有配对区和输房间号", 'id="pair"' in html and 'action="/j"' in html and "/device" in html)

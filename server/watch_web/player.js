@@ -83,6 +83,8 @@
     epBtn: $("ep-btn"), epLabel: $("ep-btn-label"), epPanel: $("ep-panel"), bigPlay: $("big-play"),
     status: $("status"), roomCode: $("room-code"), shield: $("shield"), row: $("row"),
     dock: $("dock"), dockHide: $("dock-hide"), dockShow: $("dock-show"),
+    tvPrompt: $("tv-prompt"), tvPromptText: $("tv-prompt-text"), tvPromptGo: $("tv-prompt-go"),
+    tvPromptStay: $("tv-prompt-stay"),
     queueBtn: $("queue-btn"), queueLabel: $("queue-btn-label"), queuePanel: $("queue-panel"),
     qForm: $("q-form"), qInput: $("q-input"), qGo: $("q-go"), qStatus: $("q-status"), qResults: $("q-results"),
     qItems: $("q-items"), qEmpty: $("q-empty"),
@@ -1438,7 +1440,9 @@
     }
     const back = e.key === "Escape" || e.key === "GoBack" || e.key === "BrowserBack" || BACK_CODES.has(e.keyCode);
     if (back) {
-      const open = !ui.bsPanel.hidden || !ui.epPanel.hidden || !ui.panel.hidden || !ui.queuePanel.hidden;
+      const open = !ui.bsPanel.hidden || !ui.epPanel.hidden || !ui.panel.hidden || !ui.queuePanel.hidden
+        || !ui.tvPrompt.hidden;
+      hideTvPrompt();
       ui.bsPanel.hidden = true;
       setPanel(null);
       if (open && e.key !== "Escape") e.preventDefault();   // stay on the page: only the panel closes
@@ -2126,6 +2130,7 @@
         break;
       case "members": {
         const list = Array.isArray(msg.members) ? msg.members : [];
+        lastMembers = list;
         renderMembers(list);
         renderPeople(list);
         break;
@@ -2236,14 +2241,46 @@
 
   // ---------------------------------------------------------------- 绑定的电视
   // 首页（join.html）配对过的电视：localStorage 里有设备令牌。在房间里也每隔几秒问一次 /device，
-  // 主人开了新房间就跳过去（每个房间只自动跳一次，和首页共用 FOLLOWED_KEY）；房间结束了回首页等下一个。
+  // 主人开了新房间：这里只剩电视（没有手机、电脑在看）就跳过去；还有人在看就弹一条问「去看 / 留在这里」。
+  // 每个新房间只处理一次（跳过去记 FOLLOWED_KEY，和首页共用；问过记 PROMPTED_KEY）。房间结束了回首页，
+  // 首页在主人开着好几个房间时列出来让人选。
   const TV_TOKEN_KEY = "watchTvDevice";
   const TV_FOLLOWED_KEY = "watchTvFollowed";
+  const TV_PROMPTED_KEY = "watchTvPrompted";
+  const TV_PROMPT_MS = 30000;
   const TV_PAIRED_KEY = "watchTvPaired";   // 首页和这里都会写；hello 里据此报 tv（自动交房主时电视排最后）
   const TV_POLL_MS = 5000;
   const TV_HOME_MS = 5000;
   let tvPaired = false;
   let tvHomeTimer = null;
+  let lastMembers = null;     // null = 还没收到 members：先别判断这里有没有人在看
+  let tvPromptTarget = null;
+  let tvPromptTimer = null;
+
+  function othersWatching() {
+    return !!lastMembers && lastMembers.some((m) => !m.tv);
+  }
+  function showTvPrompt(target) {
+    tvPromptTarget = target.id;
+    ui.tvPromptText.textContent = `又开了一个房间：${target.live ? "📺 " : ""}${target.title || target.id}`;
+    ui.tvPrompt.hidden = false;
+    ui.tvPromptGo.focus({ preventScroll: true });
+    clearTimeout(tvPromptTimer);
+    tvPromptTimer = setTimeout(hideTvPrompt, TV_PROMPT_MS);
+  }
+  function hideTvPrompt() {
+    clearTimeout(tvPromptTimer);
+    ui.tvPrompt.hidden = true;
+    tvPromptTarget = null;
+  }
+  ui.tvPromptGo.addEventListener("click", () => {
+    const id = tvPromptTarget;
+    hideTvPrompt();
+    if (!id) return;
+    tvSet(TV_FOLLOWED_KEY, id);
+    location.href = `/r/${encodeURIComponent(id)}`;
+  });
+  ui.tvPromptStay.addEventListener("click", hideTvPrompt);
   function tvGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
   function tvSet(k, v) { try { localStorage.setItem(k, v); } catch { /* private mode */ } }
   async function tvPoll() {
@@ -2256,13 +2293,20 @@
         const r = await resp.json();
         tvPaired = !!r.paired;
         tvSet(TV_PAIRED_KEY, tvPaired ? "1" : "");
-        const target = r.paired && r.room && typeof r.room.id === "string" ? r.room.id : null;
-        if (target === roomId) tvSet(TV_FOLLOWED_KEY, roomId);
-        else if (target && target !== tvGet(TV_FOLLOWED_KEY)) {
-          tvSet(TV_FOLLOWED_KEY, target);
-          location.href = `/r/${encodeURIComponent(target)}`;
-          return;
+        const rooms = !r.paired ? [] : Array.isArray(r.rooms) ? r.rooms : r.room ? [r.room] : [];
+        const newest = rooms.length && typeof rooms[0].id === "string" ? rooms[0] : null;
+        if (newest && newest.id === roomId) tvSet(TV_FOLLOWED_KEY, roomId);
+        else if (newest && newest.id !== tvGet(TV_FOLLOWED_KEY) && newest.id !== tvGet(TV_PROMPTED_KEY)
+                 && (ended || lastMembers)) {
+          if (ended || !othersWatching()) {
+            tvSet(TV_FOLLOWED_KEY, newest.id);
+            location.href = `/r/${encodeURIComponent(newest.id)}`;
+            return;
+          }
+          tvSet(TV_PROMPTED_KEY, newest.id);
+          showTvPrompt(newest);
         }
+        if (tvPromptTarget && !rooms.some((x) => x.id === tvPromptTarget)) hideTvPrompt();   // 那个房间已经结束了
         if (ended && tvPaired && !tvHomeTimer) tvGoHome();
       }
     } catch { /* offline: next time */ }
