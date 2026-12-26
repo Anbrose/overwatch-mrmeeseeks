@@ -38,7 +38,9 @@ button:disabled { cursor: not-allowed; }
 /* 按下的反馈：轻轻缩一下再弹回 */
 .gbtn:active, .ctl:active:not(:disabled), .ep:active:not(:disabled), .line-btn:active:not(:disabled) { scale: .94; }
 [hidden] { display: none !important; }
-:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }   /* 3px：电视上隔着沙发也看得见焦点 */
+.ep-step { display: flex; gap: 8px; margin-bottom: 10px; }
+.ep-step .line-btn { flex: 1; }
 
 .page {
   /* 画面尽量大，但整块（含下面一行人名）要能放进一屏 */

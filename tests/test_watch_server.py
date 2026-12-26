@@ -131,9 +131,12 @@ async def drain(ws, timeout=0.3):
         out.append(json.loads(msg.data))
 
 
-async def hello(client, room_id, viewer_id=None, key=None):
+async def hello(client, room_id, viewer_id=None, key=None, tv=None):
     ws = await client.ws_connect(f"/ws/{room_id}")
-    await ws.send_json({"type": "hello", "viewer_id": viewer_id, "key": key})
+    msg = {"type": "hello", "viewer_id": viewer_id, "key": key}
+    if tv is not None:
+        msg["tv"] = tv
+    await ws.send_json(msg)
     welcome = await recv_type(ws, "welcome")
     return ws, welcome
 
@@ -339,6 +342,35 @@ async def test_host_reclaim_notice():
         check("找回房主：所有人收到“房主回来了”", nb and nb["message"] == "房主回来了" and na and na["message"] == "房主回来了")
         await b.close()
         await a2.close()
+    finally:
+        await client.close()
+
+
+async def test_discord_owner_back_from_lock():
+    """手机锁屏超过宽限期：房主落到电视上；手机回来拿回房主，大家收到「房主回来了」。"""
+    offset = [0.0]
+    rooms = RoomManager(clock=lambda: time.time() + offset[0])
+    rooms_, sources, server, client = await make(rooms)
+    try:
+        room = rooms.create(1, 2, "发起人", yt(duration=300.0))
+        rid = room.room_id
+        a, wa = await hello(client, rid, key=room.owner_key)
+        t, wt = await hello(client, rid, tv=True)
+        members = await recv_type(t, "members")
+        check("hello tv：members 里标出电视", members and any(m.get("tv") for m in members["members"])
+              and not all(m.get("tv") for m in members["members"]))
+        await a.close()
+        await asyncio.sleep(0.1)
+        offset[0] += 31
+        rooms.tick()
+        check("手机锁屏过了宽限期：电视暂时当房主", room.host_id == wt["viewer_id"])
+        await drain(t)
+        a2, wa2 = await hello(client, rid, viewer_id=wa["viewer_id"])
+        nt = await recv_type(t, "notice")
+        check("Discord 房间：创建者回来拿回房主", wa2["viewer_id"] == wa["viewer_id"] and wa2["is_host"] is True)
+        check("Discord 房间：电视收到“房主回来了”", nt and nt["message"] == "房主回来了")
+        await a2.close()
+        await t.close()
     finally:
         await client.close()
 
@@ -1902,6 +1934,7 @@ async def main():
     await test_duration_and_no_change_video()
     await test_host_reclaim_notice()
     await test_discord_first_claim_no_return_notice()
+    await test_discord_owner_back_from_lock()
     await test_bili_proxy()
     await test_pages()
     test_build_mpd()

@@ -66,13 +66,14 @@ def dump_room(room: Room) -> dict:
     return {
         "room_id": room.room_id, "channel_id": room.channel_id, "creator_id": room.creator_id,
         "creator_name": room.creator_name, "owner_key": room.owner_key, "key_used": room.key_used,
-        "owner_viewer_id": room.owner_viewer_id, "app_user": room.app_user, "host_id": room.host_id, "message_id": room.message_id,
+        "owner_viewer_id": room.owner_viewer_id, "app_user": room.app_user, "host_id": room.host_id,
+        "host_auto": room.host_auto, "message_id": room.message_id,
         "version": room.version, "finished_version": room.finished_version, "created_at": room.created_at,
         "empty_since": room.empty_since,
         "playback": {"playing": room.playback.playing, "position": room.playback.position, "at": room.playback.at},
         "video": _dump_video(room.video),
         "members": [{"viewer_id": m.viewer_id, "name": m.name, "joined_at": m.joined_at,
-                     "can_control": m.can_control, "public_id": m.public_id, "online": m.connections > 0,
+                     "can_control": m.can_control, "public_id": m.public_id, "online": m.connections > 0, "tv": m.tv,
                      "gone_since": m.gone_since} for m in room.members.values()],
     }
 
@@ -131,7 +132,8 @@ def load_room(d: dict, clock, now: float) -> Room:
         key_used=bool(d.get("key_used")), message_id=None if d.get("message_id") is None else int(d["message_id"]),
         version=int(d.get("version", 0)),
         finished_version=None if d.get("finished_version") is None else int(d["finished_version"]),
-        owner_viewer_id=d.get("owner_viewer_id") or None, app_user=d.get("app_user") or None, created_at=float(d.get("created_at") or now), now=clock)
+        owner_viewer_id=d.get("owner_viewer_id") or None, host_auto=bool(d.get("host_auto")),
+        app_user=d.get("app_user") or None, created_at=float(d.get("created_at") or now), now=clock)
     if not room.room_id or not room.owner_key:
         raise ValueError("room without id or owner key")
     for m in d.get("members", []):
@@ -142,7 +144,7 @@ def load_room(d: dict, clock, now: float) -> Room:
             gone = _opt_float(m.get("gone_since"))
             gone = now - GRACE_SECONDS if gone is None else gone
         member = Member(viewer_id=str(m["viewer_id"]), name=str(m["name"]), joined_at=float(m["joined_at"]),
-                        can_control=bool(m.get("can_control")), connections=0, gone_since=gone)
+                        can_control=bool(m.get("can_control")), connections=0, gone_since=gone, tv=bool(m.get("tv")))
         if m.get("public_id"):
             member.public_id = str(m["public_id"])
         room.members[member.viewer_id] = member

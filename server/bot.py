@@ -74,11 +74,13 @@ import tv_net
 import tv_stream
 from tv_channels import Channel, ChannelTable, parse_sources_env as parse_tv_lists
 import qa_log
+import release_notes
 from qa_log import QaLog
+from release_notes import ContactStore, Release
 from vod_search import VodSearch, parse_sources_env
 from geoip import BlockLog, GeoDB, parse_allowed
 from sysstats import SystemStats
-from watch_progress import ProgressRecorder, ProgressStore
+from watch_progress import ProgressRecorder, ProgressStore, fmt_position
 from watch_requests import DAILY_LIMIT as REQUEST_DAILY_LIMIT, RequestStore
 from watch_rooms import RoomManager
 from watch_store import RoomStore
@@ -109,7 +111,7 @@ HELP_TEXT = (
     "`@mrmeeseeks disconnect` Unpair the client bound to this channel\n"
     "`@mrmeeseeks esports here` / `esports off` Post OWCS schedule, reminders, results and news in this channel "
     "(needs Manage Channels); `esports status` shows the current setup; "
-    "`esports preview` posts samples here (for testing)\n"
+    "`esports preview` posts samples here\n"
     "`@mrmeeseeks predictions` Prediction leaderboard (this week, season, your rank); "
     "`predictions reset` starts a new season (needs Manage Server)\n"
     "`@mrmeeseeks region cn` Make this channel the home of one region (cn, asia, korea, japan, pacific, emea, na, world): "
@@ -118,7 +120,9 @@ HELP_TEXT = (
     "`live remove <url>`, `live list`\n"
     "`@mrmeeseeks patches here` / `patches off` Post a summary of each new official Overwatch patch in this channel "
     "(needs Manage Channels); `patches status` shows the latest patch\n"
-    "`@mrmeeseeks 一起看 <Bilibili/YouTube link, show name or TV channel>` (or `watch`) Open a watch-together room with synced playback; `电视 <code>` pairs a TV\n"
+    "`@mrmeeseeks 一起看 <Bilibili/YouTube link, show name or TV channel>` (or `watch`) Open a synced watch-together room; "
+    "`一起看 帮助` for more\n"
+    "`@mrmeeseeks 退订` Stop update DMs\n"
     "`@mrmeeseeks help` Show this help\n"
     "In DMs, no `@mrmeeseeks` needed (admins can read DMs)\n"
     "`@mrmeeseeks wishes [game] [7d]` (admins) Get feature wishes with their votes as a CSV by DM\n"
@@ -127,8 +131,13 @@ HELP_TEXT = (
     "`@mrmeeseeks <question>` Ask about heroes, e.g. `was Cassidy nerfed recently?`, "
     "`Tracer HP`, `how many Cassidy headshots kill Mauga at 30m?`"
 )
-COMMANDS = ("connect", "status", "disconnect", "help", "analyze", "label", "announce")
-ARG_COMMANDS = ("player", "esports", "patches", "wishes", "region", "live", "predictions", "一起看", "watch", "电视", "tv")     # 带参数的指令；参数保留大小写（BattleTag 大小写敏感）
+COMMANDS = ("connect", "status", "disconnect", "help", "analyze", "label", "announce",
+            "退订", "unsubscribe", "订阅", "subscribe")
+UNSUBSCRIBED = "好的，以后不再私信你更新通知。想恢复就发 `@mrmeeseeks 订阅`（私信里直接发 `订阅`）。"
+SUBSCRIBED = "好的，以后有更新会私信告诉你。不想收了就发 `退订`。"
+REPORT_SCAN_LIMIT = 5000      # 第一次建收件人名单时，往回翻私信汇报频道多少条
+ARG_COMMANDS = ("player", "esports", "patches", "wishes", "region", "live", "predictions", "一起看", "watch", "电视", "tv",
+                "继续", "continue")     # 带参数的指令；参数保留大小写（BattleTag 大小写敏感）
 LIVE_USAGE = ("Usage: `@mrmeeseeks live add <region> <Bilibili room url or id> [label]`, "
               "`live remove <room url or id>` or `live list`. Bind the region's channel first with `@mrmeeseeks region <region>`.")
 ASK_COOLDOWN_SECONDS = 5
@@ -136,6 +145,15 @@ ASK_COOLDOWN_SECONDS = 5
 GUILD_ONLY = ("esports", "patches", "region", "live", "announce")
 DM_GUILD_ONLY = "This command only works in a server channel, not in DMs."
 WATCH_USAGE = "用法：@mrmeeseeks 一起看 <B站或YouTube链接、片名或台名>"
+WATCH_HELP_TEXT = (
+    "**一起看**\n"
+    "`@mrmeeseeks 一起看 <B站或YouTube链接、片名或台名>` 开一个同步播放的房间（也可以写 `watch`）\n"
+    "`@mrmeeseeks 继续 [片名]` 接着这个频道上次看的剧，开在上次那一集、停在上次的位置（也可以写 `continue`）\n"
+    "`@mrmeeseeks 电视 <配对码> [名字]` 绑定电视：之后你开的房间电视自己进去；`电视` 列出，`电视 解绑 <名字|全部>`\n"
+    "`@mrmeeseeks 一起看 帮助` 显示这条"
+)
+WATCH_HELP_ARGS = ("帮助", "help", "?", "？")
+CONTINUE_PREPARING = "正在找上次看的那一集…"
 _WATCH_PREFIX = re.compile(r"watch(?=\s|http)", re.IGNORECASE)     # \s 含全角空格
 
 
@@ -245,6 +263,9 @@ class MeeseeksBot(discord.Client):
     tv_table: ChannelTable | None = None     # 电视直播的频道表：WATCH_TV_LISTS 为空时为 None
     watch_service: WatchService | None = None   # 一起看的搜索和开房（App 的接口也用它）；没给就按上面几项现建
     _watch_ready = False
+    contacts: ContactStore | None = None      # 版本更新私信的收件人（见 release_notes）
+    release: Release | None = None            # 这次启动要发的更新说明
+    _release_task: asyncio.Task | None = None
 
     def __init__(self, registry: Registry, analyzer: Analyzer | None, recognizer: Recognizer,
                  labels: LabelStore, roster: Roster,
@@ -259,7 +280,8 @@ class MeeseeksBot(discord.Client):
                  vod_search: VodSearch | None = None, watch_server: WatchServer | None = None,
                  progress: ProgressStore | None = None, tv_table: ChannelTable | None = None,
                  qa_log: QaLog | None = None, report_channel_id: int | None = None,
-                 watch_service: WatchService | None = None):
+                 watch_service: WatchService | None = None,
+                 contacts: ContactStore | None = None, release: Release | None = None):
         intents = discord.Intents.default()
         intents.message_content = True
         super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions(everyone=False, roles=False))
@@ -295,6 +317,8 @@ class MeeseeksBot(discord.Client):
         self.tv_table = tv_table
         self.watch_service = watch_service
         self.qa_log, self.report_channel_id = qa_log, report_channel_id
+        self.contacts, self.release = contacts, release      # 版本更新私信（见 release_notes）
+        self._release_task: asyncio.Task | None = None
         if watch_ui is not None:
             watch_ui.edit = self.edit_watch
             watch_ui.create_vod_room = self._create_vod_room
@@ -336,6 +360,48 @@ class MeeseeksBot(discord.Client):
         if self.watch_ui and not self._watch_ready:
             self._watch_ready = True
             await self.watch_ui.end_stale()
+        # 版本更新私信：每次启动最多跑一次；每人每个版本只收一次（发过的记在 notify_contacts.json）
+        if self.contacts is not None and self.release is not None and self._release_task is None:
+            self._release_task = asyncio.create_task(self._announce_release())
+
+    async def _announce_release(self) -> None:
+        try:
+            if not self.contacts.seeded:
+                await self._seed_contacts_from_reports()
+            await release_notes.announce(self.contacts, self.release, self._dm_user)
+        except Exception:
+            log.exception("Release announcement failed")
+
+    async def _seed_contacts_from_reports(self) -> None:
+        """第一次：从私信汇报频道的历史里找出私信过 bot 的人（汇报里写着 <@id>）。"""
+        if self.report_channel_id:
+            people: dict[int, str] = {}
+            try:
+                channel = await self._channel(self.report_channel_id)
+                async for msg in channel.history(limit=REPORT_SCAN_LIMIT):
+                    if self.user is not None and msg.author.id == self.user.id:
+                        for uid in release_notes.ids_in_text(msg.content):
+                            people.setdefault(uid, "")
+            except discord.HTTPException:
+                log.exception("Could not read the DM report channel %s; seeding contacts from state files only",
+                              self.report_channel_id)
+                return       # 下次启动再试
+            n = self.contacts.add_many(people.items(), "dm")
+            log.info("Release contacts: %d user(s) found in the DM report channel, %d new", len(people), n)
+        self.contacts.mark_seeded()
+
+    async def _dm_user(self, user_id: int, text: str) -> bool:
+        try:
+            user = self.get_user(user_id) or await self.fetch_user(user_id)
+            await user.send(text)
+            return True
+        except discord.HTTPException:       # 关了私信、不在共同的服务器里、账号没了
+            log.info("Could not DM release notes to user %s", user_id)
+            return False
+
+    def _note_contact(self, user, via: str) -> None:
+        if self.contacts is not None and user is not None and not getattr(user, "bot", False):
+            self.contacts.add(user.id, getattr(user, "display_name", "") or "", via)
 
     async def _channel(self, channel_id: int):
         channel = self.get_channel(channel_id)
@@ -369,6 +435,8 @@ class MeeseeksBot(discord.Client):
         cmd, arg = parse_command(text, explicit)
         if dm and not text.strip():
             cmd = "help"        # 私信里只发了图片、贴纸等：显示帮助，不进入配对
+        if dm:
+            self._note_contact(message.author, "dm")
         if dm and cmd != "ask":
             await self._report(qa_log.dm_report(message.author.id, message.author.display_name, text))
         if dm and (cmd in GUILD_ONLY or (cmd == "predictions" and arg.strip().lower() == "reset")):
@@ -405,6 +473,10 @@ class MeeseeksBot(discord.Client):
             await self._watch(message, arg)
         elif cmd in ("电视", "tv"):
             await self._tv(message, arg)
+        elif cmd in ("继续", "continue"):
+            await self._continue(message, arg)
+        elif cmd in ("退订", "unsubscribe", "订阅", "subscribe"):
+            await self._subscription(message, cmd in ("订阅", "subscribe"))
         elif cmd == "help":
             await message.reply(HELP_TEXT)
         else:
@@ -674,6 +746,9 @@ class MeeseeksBot(discord.Client):
         if ui is None or sources is None:
             await message.reply("一起看功能没有启用。")
             return
+        if arg.strip().lower() in WATCH_HELP_ARGS:
+            await message.reply(WATCH_HELP_TEXT, allowed_mentions=discord.AllowedMentions.none())
+            return
         service = self._watch_service()
         if find_link(arg) is None:
             channels: list[Channel] = []
@@ -700,11 +775,66 @@ class MeeseeksBot(discord.Client):
             return
         room.message_id = card.id
         ui.cards.add(message.channel.id, card.id)
+        self._note_contact(message.author, "watch")
         if not delivered:
             try:
                 await message.reply(HOST_LINK_FAILED, allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException:
                 log.exception("Could not post the host-link notice in channel %s", message.channel.id)
+
+    async def _subscription(self, message: discord.Message, on: bool) -> None:
+        if self.contacts is None:
+            await message.reply("更新通知没有启用。")
+            return
+        if on:
+            self._note_contact(message.author, "subscribe")
+            self.contacts.opt_in(message.author.id)
+            await message.reply(SUBSCRIBED)
+        else:
+            self.contacts.opt_out(message.author.id)
+            await message.reply(UNSUBSCRIBED)
+
+    async def _continue(self, message: discord.Message, arg: str) -> None:
+        """接着这个频道上次看的剧：先回「正在找…」，开好房间后发卡片，再把那条改成结果。"""
+        ui = self.watch_ui
+        if ui is None:
+            await message.reply("一起看功能没有启用。")
+            return
+        none = discord.AllowedMentions.none()
+        try:
+            status = await message.reply(CONTINUE_PREPARING, allowed_mentions=none)
+        except discord.HTTPException:
+            log.exception("Could not reply in channel %s", message.channel.id)
+            return
+
+        async def set_status(text: str) -> None:
+            try:
+                await ui.edit(message.channel.id, status.id, text, None)
+            except Exception:
+                log.exception("Could not edit message %s", status.id)
+        try:
+            room, p = await self._watch_service().continue_vod(self._creator(message), arg.strip())
+        except ServiceError as e:
+            await set_status(e.message)
+            return
+        except Exception:
+            log.exception("Could not continue watching in channel %s", message.channel.id)
+            await set_status("出错了，请稍后再试")
+            return
+        delivered = await self._send_host_link(room, message.author)
+        try:
+            card = await message.reply(card_text(room, ui.rooms.clock()), view=build_watch_view(room, ui.public_url),
+                                       allowed_mentions=none)
+        except discord.HTTPException:
+            log.exception("Could not post the watch card in channel %s", message.channel.id)
+            ui.rooms.close(room.room_id, "could not post the card")
+            await set_status("出错了，请稍后再试")
+            return
+        room.message_id = card.id
+        ui.cards.add(message.channel.id, card.id)
+        self._note_contact(message.author, "watch")
+        await set_status(f"接着看：{room.video.title}（{fmt_position(room.playback.position)}）"
+                         + ("" if delivered else f"\n{HOST_LINK_FAILED}"))
 
     def _watch_service(self) -> WatchService:
         """main() 构造好交进来；没有（测试里直接设各项）就按当前的各项建一个。"""
@@ -792,6 +922,7 @@ class MeeseeksBot(discord.Client):
             return
         room.message_id = card.id
         ui.cards.add(p.channel_id, card.id)
+        self._note_contact(p.origin_message.author, "watch")
         await self._edit_search(p, f"已选择：{show.title}" + ("" if delivered else f"\n{HOST_LINK_FAILED}"))
 
     async def _open_tv(self, message: discord.Message, channel: Channel) -> None:
@@ -845,6 +976,7 @@ class MeeseeksBot(discord.Client):
             return
         room.message_id = card.id
         ui.cards.add(origin.channel.id, card.id)
+        self._note_contact(origin.author, "watch")
         await set_status(f"已选择：📺 {channel.name}" + ("" if delivered else f"\n{HOST_LINK_FAILED}"))
 
     async def _edit_search(self, p: PendingSearch, text: str) -> None:
@@ -1152,6 +1284,37 @@ class MeeseeksBot(discord.Client):
         return summary
 
 
+def seed_contacts(contacts: ContactStore, state_dir: Path, requests=None, tvs=None, rooms=None) -> None:
+    """从已有记录里补版本更新私信的收件人（只加新的，已有的不动）。"""
+    watch: dict[int, str] = {}
+    if requests is not None:
+        for r in requests.all():
+            if isinstance(r.user_id, int):
+                watch.setdefault(r.user_id, r.user_name)
+    if tvs is not None:
+        for d in tvs.all():
+            watch.setdefault(d.user_id, d.user_name)
+    if rooms is not None:
+        for r in rooms.active():
+            if r.creator_id and not r.app_user:
+                watch.setdefault(r.creator_id, r.creator_name)
+    dm: dict[int, str] = {}
+    try:
+        with open(state_dir / "qa_log.jsonl", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if e.get("where") == "dm" and isinstance(e.get("user_id"), int):
+                    dm.setdefault(e["user_id"], str(e.get("user_name", "")))
+    except OSError:
+        pass
+    n = contacts.add_many(watch.items(), "watch") + contacts.add_many(dm.items(), "dm")
+    if n:
+        log.info("Release contacts: %d new user(s) from saved watch / DM records", n)
+
+
 async def main() -> None:
     load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -1253,6 +1416,7 @@ async def main() -> None:
     # 一起看：设置了 WATCH_PUBLIC_URL（网页的公网地址）才启用
     watch_url = os.environ.get("WATCH_PUBLIC_URL", "").strip().rstrip("/")
     watch_ui = watch_sources = watch_server = vod_search = progress = tv_table = tv_session = watch_service = None
+    watch_rooms = watch_requests = tv_devices = None
     if watch_url:
         sessdata = os.environ.get("BILIBILI_SESSDATA", "").strip()
         if not sessdata:
@@ -1318,6 +1482,14 @@ async def main() -> None:
 
     # 私信汇报频道：私信里的问答和指令发到这里；频道里的问答只记进 qa_log.jsonl
     report = os.environ.get("QA_REPORT_CHANNEL_ID", "").strip()
+    # 版本更新私信的收件人：每次启动从已有记录里补（求片、绑电视、私信问答、开着的房间），见 release_notes
+    contacts = ContactStore(state_dir / "notify_contacts.json")
+    seed_contacts(contacts, state_dir, watch_requests, tv_devices, watch_rooms)
+    try:
+        releases = release_notes.load_notes()
+    except (OSError, ValueError):
+        log.exception("Could not read release notes; no update DMs this time")
+        releases = []
     registry = Registry()
     bot = MeeseeksBot(registry, analyzer, recognizer, labels, roster, store, hero_qa, esports_feed,
                       int(wish_channel) if wish_channel else None, wish_desk, wish_plans, patch_feed,
@@ -1326,7 +1498,7 @@ async def main() -> None:
                       announce_desk=announce_desk, watch_ui=watch_ui, watch_sources=watch_sources,
                       vod_search=vod_search, watch_server=watch_server, progress=progress, tv_table=tv_table,
                       qa_log=QaLog(state_dir / "qa_log.jsonl"), report_channel_id=int(report) if report else None,
-                      watch_service=watch_service)
+                      watch_service=watch_service, contacts=contacts, release=releases[0] if releases else None)
     patch_feed.icons = HeroEmojis(bot).for_patch     # 补丁摘要里英雄名旁边的头像
     if watch_server is not None:
         watch_server.channel_name = lambda cid: getattr(bot.get_channel(cid), "name", None)   # 管理后台显示频道名

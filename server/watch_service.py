@@ -12,10 +12,10 @@ from typing import Callable, Sequence
 
 from tv_channels import Channel, ChannelTable, Match
 from vod_playlist import PlaylistError
-from vod_search import SearchUnavailable, Show, VodSearch
-from watch_progress import Progress, ProgressStore
+from vod_search import SearchUnavailable, Show, VodSearch, normalize_title
+from watch_progress import Progress, ProgressStore, resume_target
 from watch_requests import AddResult, RequestStore
-from watch_rooms import Room, RoomManager, RoomsFull, TvRoomsFull
+from watch_rooms import Playback, Room, RoomManager, RoomsFull, TvRoomsFull
 from watch_server import TvUnavailable, WatchServer
 from watch_sources import Sources, VideoUnavailable
 
@@ -26,6 +26,9 @@ SEARCH_OFF = "按片名搜索没有启用"
 SEARCH_EXPIRED = "搜索结果已过期，请重新搜索"
 BAD_REQUEST = "请求不对"
 REQUESTS_OFF = "这个功能没有启用。"
+NO_PROGRESS = "这里还没有一起看过的剧，先用 `@mrmeeseeks 一起看 <片名>` 开一个。"
+NO_PROGRESS_MATCH = "这里没有看过片名里带「{query}」的剧。"
+SHOW_GONE = "资源站上找不到「{title}」了，试试 `@mrmeeseeks 一起看 {title}` 重新搜。"
 
 
 class ServiceError(Exception):
@@ -136,6 +139,43 @@ class WatchService:
             raise ServiceError("rooms_full", rooms_full_text(e.limit), 409) from e
         self.server.attach_playlist(room, playlist)
         return room
+
+    async def continue_vod(self, creator: Creator, query: str = "") -> tuple[Room, Progress]:
+        """接着上次看：这个频道（或没关联的 App 用户）最近看的一部（query 非空时只找片名带它的），
+        重新搜到同一部，开在上次那一集、停在上次的位置（暂停）。返回 (房间, 用的进度)。"""
+        if not self.search_enabled or self.progress is None:
+            raise ServiceError("search_off", SEARCH_OFF, 503)
+        found = self.progress.latest(creator.progress_scope, query)
+        if found is None:
+            if query:
+                raise ServiceError("no_progress", NO_PROGRESS_MATCH.format(query=query), 404)
+            raise ServiceError("no_progress", NO_PROGRESS, 404)
+        key, p = found
+        try:
+            shows = await self.vod_search.search(p.title)
+        except SearchUnavailable as e:
+            raise ServiceError("search_unavailable", e.message, 503) from e
+        title = normalize_title(p.title)
+        show = (next((s for s in shows if s.key == key), None)
+                or next((s for s in shows if normalize_title(s.title) == title), None))
+        if show is None:
+            raise ServiceError("show_gone", SHOW_GONE.format(title=p.title), 404)
+        hit = resume_target(show, show.start_line(), p)       # 找不到上次那一集（下架了）就从头放
+        line, episode = hit or (show.start_line(), 0)
+        try:
+            video, playlist = await self.server.prepare_vod(show, episode, line, resume=p)
+            room = self.rooms.create(creator.channel_id, creator.user_id, creator.name, video,
+                                     app_user=creator.app_user)
+        except PlaylistError as e:
+            raise ServiceError("playlist_failed", e.text, 502) from e
+        except RoomsFull as e:
+            raise ServiceError("rooms_full", rooms_full_text(e.limit), 409) from e
+        self.server.attach_playlist(room, playlist)
+        pos = p.position if hit is not None else 0.0
+        if video.duration is not None:
+            pos = min(pos, video.duration)
+        room.playback = Playback(False, max(0.0, pos), self.rooms.clock())
+        return room, p
 
     def check_tv(self) -> None:
         """直播名额已满就抛 tv_full。探测要等一会儿，先查一次免得白等。"""

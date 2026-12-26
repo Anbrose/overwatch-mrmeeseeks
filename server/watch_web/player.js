@@ -79,6 +79,7 @@
     bsBtn: $("bs-btn"), bsPanel: $("bs-panel"), bsClose: $("bs-close"),
     qr: $("qr"), bsHost: $("bs-host"), bsCode: $("bs-code"),
     liveBadge: $("live-badge"), tvPanel: $("tv-panel"), tvLineLabel: $("tv-line-label"), tvNext: $("tv-next"),
+    epPrev: $("ep-prev"), epNext: $("ep-next"),
     epBtn: $("ep-btn"), epLabel: $("ep-btn-label"), epPanel: $("ep-panel"), bigPlay: $("big-play"),
     status: $("status"), roomCode: $("room-code"), shield: $("shield"), row: $("row"),
     dock: $("dock"), dockHide: $("dock-hide"), dockShow: $("dock-show"),
@@ -1204,6 +1205,14 @@
     ui.permBtn.setAttribute("aria-expanded", String(perm));
     // the player gives way: left for the side panel (wide), up for the panel below (narrow)
     ui.row.classList.toggle("side-open", ep || perm);
+    if (ep) {
+      // remote users land on the current episode, not back on the button
+      const cur = ui.episodes.querySelector(".ep.current") || ui.vodPanel.querySelector("button:not([disabled])");
+      if (cur && !ui.vodPanel.hidden) {
+        cur.focus({ preventScroll: true });
+        cur.scrollIntoView({ block: "nearest" });
+      }
+    }
     touch();
   }
 
@@ -1329,10 +1338,108 @@
   ui.bsBtn.addEventListener("click", openBigScreen);
   ui.bsClose.addEventListener("click", () => { ui.bsPanel.hidden = true; });
   ui.bsPanel.addEventListener("click", (e) => { if (e.target === ui.bsPanel) ui.bsPanel.hidden = true; });
+  // ---- TV remote / keyboard ----
+  // TV browsers rarely move focus with the arrow keys themselves, so a long
+  // episode list could not be reached with a remote. Arrows move focus to the
+  // nearest visible control in that direction (focusing an episode scrolls the
+  // list to it); OK/Enter presses it. With nothing focused, ←/→ seek 10 s for
+  // whoever may control and OK plays/pauses. Back/Esc closes an open panel.
+  // Channel ± and the media next/previous keys change episode (host only).
+  const NAV_SEL = "button, input[type=range]";
+  const BACK_CODES = new Set([461, 10009]);   // LG webOS, Samsung Tizen "back"
+  const SEEK_STEP = 10;
+
+  function navTargets() {
+    const scope = ui.bsPanel.hidden ? document : ui.bsPanel;
+    return Array.from(scope.querySelectorAll(NAV_SEL)).filter((el) => {
+      if (el.disabled) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    });
+  }
+
+  function moveFocus(dir) {
+    const list = navTargets();
+    const from = document.activeElement;
+    if (!from || !list.includes(from)) {
+      const first = [ui.start, ui.epBtn, ui.play, ...list].find((el) => list.includes(el));
+      if (first) first.focus();
+      return !!first;
+    }
+    const a = from.getBoundingClientRect();
+    const ax = a.left + a.width / 2, ay = a.top + a.height / 2;
+    let best = null, bestScore = Infinity;
+    for (const el of list) {
+      if (el === from) continue;
+      const b = el.getBoundingClientRect();
+      const dx = b.left + b.width / 2 - ax, dy = b.top + b.height / 2 - ay;
+      const along = dir === "left" ? -dx : dir === "right" ? dx : dir === "up" ? -dy : dy;
+      const across = dir === "left" || dir === "right" ? dy : dx;
+      if (along <= 1) continue;
+      const score = along + Math.abs(across) * 2;   // prefer what is straight ahead
+      if (score < bestScore) { bestScore = score; best = el; }
+    }
+    if (best) {
+      best.focus();
+      best.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+    return !!best;
+  }
+
+  function stepSeek(delta) {
+    if (!me.canControl || !room || isLive()) return false;
+    const dur = currentDuration();
+    let pos = currentPosition() + delta;
+    if (dur) pos = Math.min(pos, dur);
+    sendControl("seek", Math.max(0, pos));
+    toast(delta < 0 ? `后退 ${-delta} 秒` : `前进 ${delta} 秒`);
+    return true;
+  }
+
+  function stepEpisode(delta) {
+    if (!me.isHost || !isVod() || preparing) return false;
+    const v = room.video;
+    const count = Array.isArray(v.episodes) ? v.episodes.length : Number(v.episode_count) || 0;
+    const index = Number(v.episode) + delta;
+    if (!(index >= 0 && index < count)) return false;
+    send({ type: "episode", index });
+    startPreparing();
+    return true;
+  }
+  ui.epPrev.addEventListener("click", () => stepEpisode(-1));
+  ui.epNext.addEventListener("click", () => stepEpisode(1));
+
   document.addEventListener("keydown", (e) => {
-    if (e.key !== "Escape") return;
-    ui.bsPanel.hidden = true;
-    setPanel(null);
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    const t = e.target;
+    if (t && ((t.tagName === "INPUT" && t.type !== "range") || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+    const back = e.key === "Escape" || e.key === "GoBack" || e.key === "BrowserBack" || BACK_CODES.has(e.keyCode);
+    if (back) {
+      const open = !ui.bsPanel.hidden || !ui.epPanel.hidden || !ui.panel.hidden;
+      ui.bsPanel.hidden = true;
+      setPanel(null);
+      if (open && e.key !== "Escape") e.preventDefault();   // stay on the page: only the panel closes
+      return;
+    }
+    const onBody = !t || t === document.body || t === document.documentElement;
+    const dir = { ArrowLeft: "left", ArrowRight: "right", ArrowUp: "up", ArrowDown: "down" }[e.key];
+    if (dir) {
+      const sideways = dir === "left" || dir === "right";
+      if (t === ui.volume && sideways) return;                          // the slider's own steps
+      if ((t === ui.seek || onBody) && sideways && stepSeek(dir === "left" ? -SEEK_STEP : SEEK_STEP)) {
+        e.preventDefault();
+        return;
+      }
+      if (moveFocus(dir)) e.preventDefault();
+      return;
+    }
+    if (e.key === "Enter" && onBody && me.canControl && room) {
+      e.preventDefault();
+      togglePlay();
+      return;
+    }
+    const ep = { ChannelUp: 1, ChannelDown: -1, MediaTrackNext: 1, MediaTrackPrevious: -1 }[e.key];
+    if (ep && stepEpisode(ep)) e.preventDefault();
   });
 
   function isVod() {
@@ -1432,6 +1539,8 @@
       if (current && names && shown !== episodesShown) btn.scrollIntoView({ block: "nearest" });
     });
     episodesShown = shown;
+    ui.epPrev.disabled = preparing || !(v.episode > 0);
+    ui.epNext.disabled = preparing || !(v.episode + 1 < count);
     // Sources are numbered, never named: viewers should not see which site a stream comes from.
     ui.lineLabel.textContent = `来源${(Number(v.line) || 0) + 1}（共 ${v.line_count || 0} 个）`;
     ui.nextLine.disabled = preparing || (Number(v.line_count) || 0) <= 1;
@@ -1483,7 +1592,7 @@
       return { el, dot, name, mark, m: null };
     }, (row, m) => {
       paintDot(row.dot, m);
-      row.name.textContent = m.name;
+      row.name.textContent = (m.tv ? "📺 " : "") + m.name;
       row.mark.hidden = !m.is_host;
       row.el.title = m.health ? m.health_note || "" : "还不知道";
     });
@@ -1541,7 +1650,7 @@
       return row;
     }, (row, m) => {
       paintDot(row.dot, m);
-      row.label.textContent = m.name;
+      row.label.textContent = (m.tv ? "📺 " : "") + m.name;
       row.sw.setAttribute("aria-checked", String(!!m.can_control));
       row.sw.setAttribute("aria-label", `${m.name} 控制播放`);
       row.crown.setAttribute("aria-label", `把房主交给 ${m.name}`);
@@ -1809,7 +1918,7 @@
       return;
     }
     ws.addEventListener("open", () => {
-      send({ type: "hello", viewer_id: viewerId || null, key: hostKey || null });
+      send({ type: "hello", viewer_id: viewerId || null, key: hostKey || null, tv: tvGet(TV_PAIRED_KEY) === "1" });
     });
     ws.addEventListener("message", (ev) => {
       let msg;
@@ -1973,6 +2082,7 @@
   // 主人开了新房间就跳过去（每个房间只自动跳一次，和首页共用 FOLLOWED_KEY）；房间结束了回首页等下一个。
   const TV_TOKEN_KEY = "watchTvDevice";
   const TV_FOLLOWED_KEY = "watchTvFollowed";
+  const TV_PAIRED_KEY = "watchTvPaired";   // 首页和这里都会写；hello 里据此报 tv（自动交房主时电视排最后）
   const TV_POLL_MS = 5000;
   const TV_HOME_MS = 5000;
   let tvPaired = false;
@@ -1988,6 +2098,7 @@
       if (resp.ok) {
         const r = await resp.json();
         tvPaired = !!r.paired;
+        tvSet(TV_PAIRED_KEY, tvPaired ? "1" : "");
         const target = r.paired && r.room && typeof r.room.id === "string" ? r.room.id : null;
         if (target === roomId) tvSet(TV_FOLLOWED_KEY, roomId);
         else if (target && target !== tvGet(TV_FOLLOWED_KEY)) {

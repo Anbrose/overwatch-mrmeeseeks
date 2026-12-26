@@ -1,6 +1,9 @@
 """一起看视频的房间状态（与 Discord、网络层无关，便于单独测试）。
 
 规则：进房默认只能看；只有房主能开关别人的控制权、换视频；控制权 = 播放、暂停、拖进度条。
+房主交接：房主不在时自动交给最早进来的人，电视（Member.tv）排在手机、电脑后面；自动交出去的房主
+（host_auto）遇到用过房主链接的人（owner_viewer_id）回来、或有手机电脑进来顶替电视时会让出来。
+房主亲手交出去的（transfer_host）不会被抢回。
 网络层通过 RoomManager.listeners 订阅状态变化（kind: members/playback/video/permissions/host/closed/finished）；
 finished = 在线的 vod 房间播到结尾（只通知一次，由网络层决定要不要自动下一集）。
 """
@@ -100,6 +103,7 @@ class Member:
     connections: int = 0
     gone_since: float | None = None
     public_id: str = field(default_factory=lambda: secrets.token_urlsafe(8))   # 公开 id：members 列表、grant 用
+    tv: bool = False     # 绑定过的电视（网页自报）：自动交房主时排最后
 
 
 @dataclass
@@ -134,7 +138,8 @@ class Room:
     closed: bool = False
     version: int = 0                      # 每次换视频 +1
     finished_version: int | None = None   # 已经通知过 finished 的 version
-    owner_viewer_id: str | None = None    # 用房主链接拿回房主身份的人
+    owner_viewer_id: str | None = None    # 用房主链接拿回房主身份的人；他断线超过宽限期再回来仍认得
+    host_auto: bool = False               # 现在的房主是自动交接来的（不是房主链接、也不是亲手交的）
     app_user: str | None = None           # App 用户 id；Discord 开的房间为 None（App 房间的房主密钥可反复找回房主）
     created_at: float = 0.0               # 建房时间（clock），管理后台显示「开了多久」
     now: Callable[[], float] = field(default=time.time, repr=False)
@@ -215,13 +220,20 @@ class RoomManager:
             raise TvRoomsFull(self.max_tv_rooms)
 
     def _ensure_host(self, room: Room) -> bool:
-        """房主不在房间里就交给最早进来的人；房间空了就没有房主。返回房主是否变了。"""
+        """房主不在房间里就交给最早进来的人（电视排最后）；自动交给电视的房主，有手机电脑在时让给他们；
+        房间空了就没有房主。返回房主是否变了。"""
         present = room.present()
         old = room.host_id
+        people = [m for m in present if not m.tv]
+        host = room.members.get(old) if old else None
         if not present:
             room.host_id = None
-        elif room.host_id not in {m.viewer_id for m in present}:
-            room.host_id = present[0].viewer_id
+            room.host_auto = False
+        elif host is None or host not in present:
+            room.host_id = (people or present)[0].viewer_id
+            room.host_auto = True
+        elif host.tv and room.host_auto and people:
+            room.host_id = people[0].viewer_id
         return room.host_id != old
 
     def _is_host(self, room: Room, viewer_id: str) -> bool:
@@ -261,7 +273,9 @@ class RoomManager:
     def active(self) -> list[Room]:
         return [r for r in self.rooms.values() if not r.closed]
 
-    def connect(self, room_id, viewer_id: str | None, key: str | None) -> Member:
+    def connect(self, room_id, viewer_id: str | None, key: str | None, tv: bool = False) -> Member:
+        """tv：网页说自己是绑定过的电视。用过房主链接的人回来（同一个 viewer_id，哪怕断线已经超过宽限期）
+        拿回自动交出去的房主。"""
         room = self.get(room_id)
         if room is None:
             raise KeyError(room_id)
@@ -271,16 +285,22 @@ class RoomManager:
                  and secrets.compare_digest(key.encode("utf-8", "surrogatepass"), room.owner_key.encode("utf-8", "surrogatepass")))
         member = room.members.get(viewer_id) if isinstance(viewer_id, str) else None
         if member is None:
-            vid = secrets.token_urlsafe(12)
+            # 房主断线超过宽限期被清掉了：viewer_id 只发给过本人，凭它认回来
+            owner_back = isinstance(viewer_id, str) and viewer_id == room.owner_viewer_id
+            vid = viewer_id if owner_back else secrets.token_urlsafe(12)
             name = random_name({m.name for m in room.members.values()})
             member = room.members[vid] = Member(vid, name, now)
+        member.tv = bool(tv)
         member.connections += 1
         member.gone_since = None
         room.empty_since = None
         if claim:
             room.key_used = True
             room.owner_viewer_id = member.viewer_id
+        if claim or (member.viewer_id == room.owner_viewer_id
+                     and (room.host_auto or room.host_id not in room.members)):
             room.host_id = member.viewer_id
+            room.host_auto = False
         self._ensure_host(room)
         self._notify(room, "members")
         self._notify(room, "host")
@@ -355,6 +375,7 @@ class RoomManager:
         if old is not None:
             old.can_control = True
         room.host_id = target.viewer_id
+        room.host_auto = False
         self._notify(room, "host")
         return target
 

@@ -99,6 +99,13 @@ class ProgressStore:
     def get(self, scope: int | str, key: str) -> Progress | None:
         return self.data.get(scope_key(scope), {}).get(key)
 
+    def latest(self, scope: int | str, query: str = "") -> tuple[str, Progress] | None:
+        """这个范围里最近看的一部：(show key, 进度)。query 非空时只看片名包含它的（不分大小写、忽略空格）。"""
+        q = "".join(query.split()).lower()
+        shows = [(k, p) for k, p in self.data.get(scope_key(scope), {}).items()
+                 if not q or q in "".join(p.title.split()).lower()]
+        return max(shows, key=lambda kp: kp[1].updated_at, default=None)
+
     def record(self, scope: int | str, key: str, p: Progress) -> bool:
         k = scope_key(scope)
         if not p.position >= MIN_POSITION:
@@ -160,6 +167,11 @@ def _fmt_time(seconds: float) -> str:
     h, rem = divmod(s, 3600)
     m, sec = divmod(rem, 60)
     return f"{h}:{m:02d}:{sec:02d}" if h else f"{m}:{sec:02d}"
+
+
+def fmt_position(seconds: float) -> str:
+    """播放位置，如 12:34 / 1:02:03。"""
+    return _fmt_time(seconds)
 
 
 def resume_line(p: Progress, show_episode_count: int) -> str:

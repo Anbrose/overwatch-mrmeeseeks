@@ -502,8 +502,60 @@ def test_discord_room_key_once():
     m.disconnect(r.room_id, owner.viewer_id)
     now[0] += wr.GRACE_SECONDS + 1
     m.tick()
-    m.connect(r.room_id, owner.viewer_id, r.owner_key)
-    check("discord room: key does not reclaim", r.host_id == other.viewer_id)
+    stranger = m.connect(r.room_id, None, r.owner_key)
+    check("discord room: used key does not reclaim in another browser",
+          r.host_id == other.viewer_id and stranger.viewer_id != owner.viewer_id)
+    back = m.connect(r.room_id, owner.viewer_id, None)
+    check("discord room: owner's browser gets host back after the grace period",
+          back.viewer_id == owner.viewer_id and r.host_id == owner.viewer_id and not r.host_auto)
+
+
+def test_owner_returns_only_auto_host():
+    m, r = mk()
+    owner = m.connect(r.room_id, None, r.owner_key)
+    a = m.connect(r.room_id, None, None)
+    check("transfer: a is host", m.transfer_host(r.room_id, owner.viewer_id, a.public_id) is a and not r.host_auto)
+    m.disconnect(r.room_id, owner.viewer_id)
+    now[0] += wr.GRACE_SECONDS + 1
+    m.tick()
+    m.connect(r.room_id, owner.viewer_id, None)
+    check("host handed over by hand is not taken back", r.host_id == a.viewer_id)
+    m.disconnect(r.room_id, a.viewer_id)
+    now[0] += wr.GRACE_SECONDS + 1
+    m.tick()
+    check("a left: host back to owner (only one present)", r.host_id == owner.viewer_id)
+
+
+def test_tv_is_last_resort_host():
+    m, r = mk()
+    owner = m.connect(r.room_id, None, r.owner_key)
+    tv = m.connect(r.room_id, None, None, tv=True)
+    m.disconnect(r.room_id, owner.viewer_id)       # phone locked
+    now[0] += wr.GRACE_SECONDS + 1
+    m.tick()
+    check("only the TV left: TV is host for now", r.host_id == tv.viewer_id and r.host_auto)
+    phone = m.connect(r.room_id, None, None)
+    check("a phone joins: it takes over from the TV", r.host_id == phone.viewer_id and r.host_auto)
+    m.disconnect(r.room_id, phone.viewer_id)
+    now[0] += wr.GRACE_SECONDS + 1
+    m.tick()
+    check("phone gone: TV again", r.host_id == tv.viewer_id)
+    events.clear()
+    m.connect(r.room_id, owner.viewer_id, None)    # phone unlocked
+    check("owner back: host returns to owner", r.host_id == owner.viewer_id and not r.host_auto)
+    check("owner back: host event sent", ("host", r.room_id) in events)
+    check("tv flag kept on member", tv.tv and not owner.tv)
+
+
+def test_tv_first_in_room():
+    m, r = mk()
+    tv = m.connect(r.room_id, None, None, tv=True)
+    check("TV first in the room: host", r.host_id == tv.viewer_id)
+    a = m.connect(r.room_id, None, None)
+    check("then a person: they become host", r.host_id == a.viewer_id)
+    m.transfer_host(r.room_id, a.viewer_id, tv.public_id)
+    b = m.connect(r.room_id, None, None)
+    check("TV made host by hand keeps it", r.host_id == tv.viewer_id)
 
 
 if __name__ == "__main__":
@@ -536,6 +588,9 @@ if __name__ == "__main__":
     test_progress_scope()
     test_unlinked_room_reclaim()
     test_discord_room_key_once()
+    test_owner_returns_only_auto_host()
+    test_tv_is_last_resort_host()
+    test_tv_first_in_room()
     passed = sum(1 for _, ok in results if ok)
     print(f"\n{passed}/{len(results)} passed")
     sys.exit(0 if passed == len(results) else 1)

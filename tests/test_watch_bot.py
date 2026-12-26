@@ -146,7 +146,10 @@ def test_parse_and_route():
     check("watch 紧贴链接", bot.parse_command("watch" + url) == ("watch", url))
     check("watch 后全角空格 / 大小写", bot.parse_command("Watch\u3000" + url) == ("watch", url))
     check("watch 开头的普通问题不是指令", bot.parse_command("watchpoint genji?") == ("ask", "watchpoint genji?"))
-    check("帮助里有一起看", "`@mrmeeseeks 一起看 <Bilibili/YouTube link, show name or TV channel>` (or `watch`)" in bot.HELP_TEXT)
+    check("帮助里有一起看", "`@mrmeeseeks 一起看 <Bilibili/YouTube link, show name or TV channel>` (or `watch`)" in bot.HELP_TEXT
+          and "`一起看 帮助`" in bot.HELP_TEXT)
+    check("一起看帮助列出继续和电视", "继续" in bot.WATCH_HELP_TEXT and "电视 <配对码>" in bot.WATCH_HELP_TEXT
+          and len(bot.WATCH_HELP_TEXT) < 2000)
     check("按片名一起看", bot.parse_command("一起看 绝命毒师") == ("一起看", "绝命毒师")
           and bot.parse_command("watch Breaking Bad") == ("watch", "Breaking Bad"))
 
@@ -1007,8 +1010,36 @@ def test_tv_card_text():
     check("tv 卡片暂停", "⏸ 已暂停 · 👥 1 人在看" in text and "/" not in text and "0:" not in text)
 
 
+def test_continue_command():
+    from watch_progress import Progress, ProgressStore
+    prog = ProgressStore(None)
+    prog.record(555, "k1", Progress("绝命毒师 第一季", 3, 754.0, 10.0))
+    ui, rooms, clock, edits = make_ui()
+    ws = FakeWatchServer()
+    b = make_bot(ui, FakeSources(yt()), FakeVodSearch([show()]), ws, prog)
+    msg = FakeMessage(uid=42, name="小红")
+    check("parse：继续带参数", bot.parse_command("继续 绝命") == ("继续", "绝命")
+          and bot.parse_command("continue") == ("continue", "") and bot.parse_command("继续") == ("继续", ""))
+    asyncio.run(b._continue(msg, ""))
+    room = rooms.active()[0] if rooms.active() else None
+    check("继续：先回正在找", msg.replies[0][0] == bot.CONTINUE_PREPARING)
+    check("继续：开在第 4 集 12:34、暂停", room is not None and room.video.vod.episode == 3
+          and room.playback.position == 754.0 and not room.playback.playing and room.creator_id == 42)
+    check("继续：发卡片、房主链接私信", room is not None and room.message_id == 7002 and ui.cards.all() == [(555, 7002)]
+          and msg.dms == [wui.host_link_text(PUBLIC, room)])
+    check("继续：状态改成接着看", edits and edits[-1][1] == 7001 and edits[-1][2].startswith("接着看：绝命毒师")
+          and "12:34" in edits[-1][2])
+    msg2 = FakeMessage(uid=42, channel_id=999)
+    asyncio.run(b._continue(msg2, ""))
+    check("继续：别的频道没看过", "还没有" in edits[-1][2] and len(rooms.active()) == 1)
+    msg3 = FakeMessage()
+    asyncio.run(b._watch(msg3, "帮助"))
+    check("一起看 帮助：回帮助、不搜索", msg3.replies[0][0] == bot.WATCH_HELP_TEXT and b.vod_search.calls == ["绝命毒师 第一季"])
+
+
 if __name__ == "__main__":
     test_parse_and_route()
+    test_continue_command()
     test_card_text()
     test_build_view()
     test_watch_command()

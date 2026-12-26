@@ -784,7 +784,7 @@ class WatchServer:
                 health[c.viewer_id] = (c.health, c.health_note)
         return {"type": "members", "members": [
             {"id": m.public_id, "name": m.name, "can_control": m.can_control,
-             "is_host": m.viewer_id == room.host_id,
+             "is_host": m.viewer_id == room.host_id, "tv": m.tv,
              "health": health.get(m.viewer_id, ("", ""))[0], "health_note": health.get(m.viewer_id, ("", ""))[1]}
             for m in room.present()]}
 
@@ -899,8 +899,9 @@ class WatchServer:
             await end()
             return ws
         prev_host = room.host_id
+        was_owner = room.owner_viewer_id is not None and viewer_id == room.owner_viewer_id   # 第一次用房主链接不算「回来」
         member = self.rooms.connect(room_id, viewer_id if isinstance(viewer_id, str) else None,
-                                    key if isinstance(key, str) else None)
+                                    key if isinstance(key, str) else None, tv=hello.get("tv") is True)
         conn = _Conn(ws, room_id, member.viewer_id, ua=ua[:300])
         try:
             self.conns.setdefault(room_id, set()).add(conn)
@@ -911,9 +912,9 @@ class WatchServer:
                        "is_host": is_host, "can_control": can_control})
             conn.push(self._state_msg(room))
             conn.push(self._members_msg(room))
-            if (room.app_user is not None and room.owner_viewer_id == member.viewer_id
+            if (was_owner and room.owner_viewer_id == member.viewer_id
                     and prev_host is not None and prev_host != member.viewer_id and room.host_id == member.viewer_id):
-                back = {"type": "notice", "message": HOST_RETURNED}     # App 房间创建者用密钥找回房主
+                back = {"type": "notice", "message": HOST_RETURNED}     # 创建者回来，拿回自动交出去的房主
                 for c in self.conns.get(room_id, ()):
                     c.push(back)
             async for msg in ws:

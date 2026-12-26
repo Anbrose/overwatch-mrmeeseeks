@@ -85,6 +85,13 @@ def test_roundtrip():
     check("重启前在线的人算在场，没连接", [x.viewer_id for x in back.present()] == [host.viewer_id, guest.viewer_id, gone.viewer_id][:3]
           or {x.viewer_id for x in back.present()} >= {host.viewer_id, guest.viewer_id})
     check("有人要回来的房间不算空房", back.empty_since is None)
+    tvm = m.connect(r.room_id, None, None, tv=True)
+    r.host_auto = True
+    b2 = load_room(json.loads(json.dumps(dump_room(r))), lambda: now[0], now[0])
+    check("电视标记和自动交接的房主原样", b2.members[tvm.viewer_id].tv and not b2.members[guest.viewer_id].tv
+          and b2.host_auto)
+    check("旧存档没有这两项：默认不是电视、不是自动", not load_room(saved, lambda: now[0], now[0]).host_auto
+          and not any(x.tv for x in load_room(saved, lambda: now[0], now[0]).members.values()))
 
     tv = m.create(8, 43, "小红", mktv())
     tb = load_room(json.loads(json.dumps(dump_room(tv))), lambda: now[0], now[0])

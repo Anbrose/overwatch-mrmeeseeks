@@ -14,6 +14,7 @@
 | `server/herodata.py` | 英雄数据：从 Wiki 抓取、缓存到 JSON、定时刷新、按中英文名查英雄 |
 | `server/damage.py` | 伤害衰减、护甲/护盾、爆头倍率、几枪击杀（纯函数） |
 | `server/hero_qa.py` | 英雄问答：Claude tool use 循环，数字只来自上面两个模块和 `matchups.py` |
+| `server/release_notes.py` | 版本更新私信：读 `server/release_notes.json`（最新的在最前面），新版启动后把最前面那条私信给收件人名单（`STATE_DIR/notify_contacts.json`：私信过 bot、在 Discord 开过一起看房间、求过片、绑过电视的人；第一次从私信汇报频道的历史里补）；每版每人只发一次，`退订` / `订阅` |
 | `server/qa_log.py` | 英雄问答记录（`STATE_DIR/qa_log.jsonl`，私信和频道的都记）和私信汇报文案（`QA_REPORT_CHANNEL_ID`：私信问答和其他私信指令；频道里的问答不汇报） |
 | `server/matchups.py` | 英雄对位（克制）数据：从 counterwatch.gg 抓取、缓存、每日刷新 |
 | `server/esports.py` | 赛事数据：解析 Liquipedia:Matches（比赛）和 esports.overwatch.com 首页（新闻） |
@@ -28,7 +29,7 @@
 | `server/live_watch.py` | 开播通知：手动登记的 B 站直播间（`live_sources.json`）、状态查询、开播/下播判定。不依赖 discord.py |
 | `server/patchnotes.py` | 官方补丁说明：抓取 overwatch.blizzard.com 的当月和上月补丁页，解析成整篇文本 + 按英雄分组的改动 |
 | `server/patch_feed.py` | 补丁推送：`PatchFeed` 定时检查、用 `PatchSummarizer`（Claude）写摘要并发到频道；也给英雄问答提供最近的官方补丁 |
-| `server/watch_rooms.py` | 一起看房间：状态（播放/暂停/位置）、观众、控制权限、房主交接、过期；不依赖网络和 Discord |
+| `server/watch_rooms.py` | 一起看房间：状态（播放/暂停/位置）、观众、控制权限、房主交接、过期；不依赖网络和 Discord。房主交接：自动交给最早进来的人，电视（网页 hello 里报 `tv`）排最后；自动交出去的（`host_auto`）在房主链接的主人（`owner_viewer_id`，断线超过宽限期也认得）回来、或有非电视的人进来顶替电视时让出；亲手交出去的不抢回 |
 | `server/watch_sources.py` | 一起看视频源：解析 B 站 / YouTube 链接，取 B 站 DASH 流地址（buvid3、WBI 签名）和 YouTube 信息 |
 | `server/vod_search.py` | 一起看按片名搜索：解析 `WATCH_VOD_SOURCES`，并发查询采集接口（`?ac=detail&wd=`），只留 https 的 `.m3u8` 片源，多个接口按「片名+年份」合并、按贴近程度排序，最多 10 条 |
 | `server/vod_playlist.py` | 一起看 vod 播放列表：取 m3u8（master 跟进一层最高码率）、改写成全绝对 https 地址（密钥地址改成本服务器的 `key{n}`，原地址记在 `Playlist.keys`，`fetch_key` 取）、去掉片中插入的广告、试播探测（带 Origin 的 Range 请求，m3u8 和片段的跳转链也只认 https）、按线路找第一条能播的；`WatchServer.prepare_vod` 给整个过程加 45 秒总时限（`VOD_PREPARE_TIMEOUT`），超时按「这一集暂时没有能播的片源」处理 |

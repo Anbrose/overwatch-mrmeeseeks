@@ -253,6 +253,38 @@ def test_add_request():
     check("空片名 bad_request", e is not None and e.code == "bad_request")
 
 
+def test_continue_vod():
+    prog = ProgressStore(None)
+    prog.record(5, "k1", Progress("绝命毒师 第一季", 1, 300.0, 10.0))
+    prog.record(5, "k2", Progress("老友记 第一季", 2, 100.0, 20.0))
+    prog.record(6, "k3", Progress("别的频道的剧", 0, 90.0, 30.0))
+    shows = [show("老友记 第一季", "k2", eps=5), show("绝命毒师 第一季", "k1")]
+    svc, rooms, server, vs = make(shows=shows, progress=prog)
+    room, p = asyncio.run(svc.continue_vod(Creator(5, 7, "小明")))
+    check("继续：频道里最近看的一部", p.title == "老友记 第一季" and vs.calls[-1] == "老友记 第一季")
+    check("继续：开在上次那一集", room.video.vod.show.key == "k2" and room.video.vod.episode == 2
+          and server.prepared[-1][1] == 2 and room.video.vod.resume == p)
+    check("继续：停在上次的位置、暂停", not room.playback.playing and room.playback.position == 100.0)
+    check("继续：挂上 playlist、开房的人", server.attached[-1][0] == room.room_id and room.creator_id == 7)
+    room2, p2 = asyncio.run(svc.continue_vod(Creator(5, 7, "小明"), "绝命"))
+    check("继续 <片名>：按片名找", p2.title == "绝命毒师 第一季" and room2.video.vod.episode == 1
+          and room2.playback.position == 300.0)
+    e = err(lambda: svc.continue_vod(Creator(9, 7, "小明")))
+    check("没看过：no_progress", e is not None and e.code == "no_progress" and "还没有" in e.message)
+    e = err(lambda: svc.continue_vod(Creator(5, 7, "小明"), "不存在"))
+    check("片名对不上：no_progress，带片名", e is not None and e.code == "no_progress" and "不存在" in e.message)
+    svc2, *_ = make(shows=[show("别的", "zz")], progress=prog)
+    e = err(lambda: svc2.continue_vod(Creator(5, 7, "小明")))
+    check("资源站上没了：show_gone", e is not None and e.code == "show_gone" and "老友记" in e.message)
+    prog.record(5, "k4", Progress("短剧", 7, 50.0, 40.0))
+    svc3, _, server3, _ = make(shows=[show("短剧", "k4", eps=3)], progress=prog)
+    room3, _ = asyncio.run(svc3.continue_vod(Creator(5, 7, "小明")))
+    check("那一集下架了：从第 1 集开头", room3.video.vod.episode == 0 and room3.playback.position == 0.0)
+    svc4, *_ = make(progress=prog, vod=False)
+    e = err(lambda: svc4.continue_vod(Creator(5, 7, "小明")))
+    check("没有资源站：search_off", e is not None and e.code == "search_off")
+
+
 if __name__ == "__main__":
     test_search_caches_and_expires()
     test_search_seen_uses_channel()
@@ -265,6 +297,7 @@ if __name__ == "__main__":
     test_create_tv()
     test_create_link()
     test_add_request()
+    test_continue_vod()
     passed = sum(r for _, r in results)
     print(f"\n{passed}/{len(results)} passed")
     sys.exit(0 if passed == len(results) else 1)

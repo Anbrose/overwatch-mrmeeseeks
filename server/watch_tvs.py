@@ -180,6 +180,9 @@ class TvDeviceStore:
         log.info("watch TV %s paired to user %s", device.id, user_id)
         return device
 
+    def all(self) -> list[TvDevice]:
+        return sorted(self._devices.values(), key=lambda d: d.paired_at)
+
     def for_user(self, user_id: int) -> list[TvDevice]:
         return sorted((d for d in self._devices.values() if d.user_id == user_id), key=lambda d: d.paired_at)
 

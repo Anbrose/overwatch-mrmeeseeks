@@ -74,7 +74,8 @@
   <script>
   // 老电视浏览器也要能跑：只用 ES5 + XMLHttpRequest。
   (function () {
-    var TOKEN_KEY = "watchTvDevice", FOLLOWED_KEY = "watchTvFollowed", POLL_MS = 3000;
+    // PAIRED_KEY：房间页据此在 hello 里说「我是电视」（自动交房主时电视排最后）
+    var TOKEN_KEY = "watchTvDevice", FOLLOWED_KEY = "watchTvFollowed", PAIRED_KEY = "watchTvPaired", POLL_MS = 3000;
     function $(id) { return document.getElementById(id); }
     function get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
     function set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* 存不了就每次都是新电视 */ } }
@@ -84,6 +85,7 @@
 
     function show(r) {
       if (r.device) set(TOKEN_KEY, r.device);
+      set(PAIRED_KEY, r.paired ? "1" : "");
       $("pair").hidden = false;
       $("unpaired").hidden = r.paired;
       $("paired").hidden = !r.paired;
