@@ -80,9 +80,12 @@ from release_notes import ContactStore, Release
 from vod_search import VodSearch, parse_sources_env
 from geoip import BlockLog, GeoDB, parse_allowed
 from sysstats import SystemStats
+from watch_follow import FollowStore, followed_in, new_names, run_daily as run_follow_daily
 from watch_progress import ProgressRecorder, ProgressStore, fmt_position
 from watch_requests import DAILY_LIMIT as REQUEST_DAILY_LIMIT, RequestStore
 from watch_rooms import RoomManager
+from watch_schedule import (LATE_LIMIT, MAX_PER_CHANNEL as SCHEDULE_MAX, ScheduleFull, ScheduleStore, WhenError,
+                            parse_when, when_text)
 from watch_store import RoomStore
 from watch_tvs import NAME_MAX, MAX_PER_USER, TooManyTvs, TvDeviceStore
 from app_users import AppUserStore
@@ -90,9 +93,9 @@ from watch_api import setup_api
 from watch_server import WatchServer, load_admin_key
 from watch_service import Creator, ServiceError, WatchService
 from watch_sources import QUALITY_QN, Sources, find_link
-from watch_ui import (HOST_LINK_FAILED, PICK_PREPARING, CardStore, PendingSearch, PickSelect, RequestButton, WatchUI,
-                      build_pick_embeds, build_pick_view, build_want_view, host_link_text, search_header,
-                      card_text, build_view as build_watch_view)
+from watch_ui import (HOST_LINK_FAILED, PICK_PREPARING, CardStore, FollowButton, PendingSearch, PickSelect, RequestButton,
+                      ScheduleButton, WatchUI, build_follow_view, build_pick_embeds, build_pick_view, build_schedule_view,
+                      build_want_view, host_link_text, search_header, card_text, build_view as build_watch_view)
 from ws_server import WSServer
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
@@ -137,7 +140,7 @@ UNSUBSCRIBED = "好的，以后不再私信你更新通知。想恢复就发 `@m
 SUBSCRIBED = "好的，以后有更新会私信告诉你。不想收了就发 `退订`。"
 REPORT_SCAN_LIMIT = 5000      # 第一次建收件人名单时，往回翻私信汇报频道多少条
 ARG_COMMANDS = ("player", "esports", "patches", "wishes", "region", "live", "predictions", "一起看", "watch", "电视", "tv",
-                "继续", "continue")     # 带参数的指令；参数保留大小写（BattleTag 大小写敏感）
+                "继续", "continue", "追更", "follow", "约", "schedule")     # 带参数的指令；参数保留大小写（BattleTag 大小写敏感）
 LIVE_USAGE = ("Usage: `@mrmeeseeks live add <region> <Bilibili room url or id> [label]`, "
               "`live remove <room url or id>` or `live list`. Bind the region's channel first with `@mrmeeseeks region <region>`.")
 ASK_COOLDOWN_SECONDS = 5
@@ -150,10 +153,19 @@ WATCH_HELP_TEXT = (
     "`@mrmeeseeks 一起看 <B站或YouTube链接、片名或台名>` 开一个同步播放的房间（也可以写 `watch`）\n"
     "`@mrmeeseeks 继续 [片名]` 接着这个频道上次看的剧，开在上次那一集、停在上次的位置（也可以写 `continue`）\n"
     "`@mrmeeseeks 电视 <配对码> [名字]` 绑定电视：之后你开的房间电视自己进去；`电视` 列出，`电视 解绑 <名字|全部>`\n"
+    "`@mrmeeseeks 约 <时间> <片名>` 约大家一起看（悉尼时间，如 `约 今晚8点 绝命毒师`）：点「我要来」的人开始前 5 分钟被 @，"
+    "到点自动开房；`约` 列出这里的约定（也可以写 `schedule`）\n"
+    "`@mrmeeseeks 追更` 这里近 30 天一起看过的剧出了新集，每天 18:00 在这里提醒；`追更 关 <片名>` / `追更 开 <片名>`（也可以写 `follow`）\n"
     "`@mrmeeseeks 一起看 帮助` 显示这条"
 )
 WATCH_HELP_ARGS = ("帮助", "help", "?", "？")
 CONTINUE_PREPARING = "正在找上次看的那一集…"
+SCHEDULE_USAGE = "用法：`@mrmeeseeks 约 <时间> <片名>`，例如 `约 今晚8点 绝命毒师`、`约 明天20:30 狂飙`、`约 周六晚上9点 繁花`（悉尼时间）"
+SCHEDULE_OFF = "约片没有启用。"
+SCHEDULE_TICK = 20.0          # 每隔几秒看一次有没有要提醒 / 开房的约定
+FOLLOW_OFF = "追更没有启用。"
+FOLLOW_USAGE = "用法：`@mrmeeseeks 追更` 看这里追着的剧；`追更 关 <片名>` 不再提醒这一部；`追更 开 <片名>` 恢复"
+FOLLOW_GONE = "这条提醒已经失效了，用 `@mrmeeseeks 一起看 <片名>` 开房吧"
 _WATCH_PREFIX = re.compile(r"watch(?=\s|http)", re.IGNORECASE)     # \s 含全角空格
 
 
@@ -266,6 +278,9 @@ class MeeseeksBot(discord.Client):
     contacts: ContactStore | None = None      # 版本更新私信的收件人（见 release_notes）
     release: Release | None = None            # 这次启动要发的更新说明
     _release_task: asyncio.Task | None = None
+    follows: FollowStore | None = None        # 追更（watch_follow）
+    schedules: ScheduleStore | None = None    # 约片（watch_schedule）
+    _plan_tasks: list | None = None
 
     def __init__(self, registry: Registry, analyzer: Analyzer | None, recognizer: Recognizer,
                  labels: LabelStore, roster: Roster,
@@ -281,7 +296,8 @@ class MeeseeksBot(discord.Client):
                  progress: ProgressStore | None = None, tv_table: ChannelTable | None = None,
                  qa_log: QaLog | None = None, report_channel_id: int | None = None,
                  watch_service: WatchService | None = None,
-                 contacts: ContactStore | None = None, release: Release | None = None):
+                 contacts: ContactStore | None = None, release: Release | None = None,
+                 follows: FollowStore | None = None, schedules: ScheduleStore | None = None):
         intents = discord.Intents.default()
         intents.message_content = True
         super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions(everyone=False, roles=False))
@@ -319,10 +335,13 @@ class MeeseeksBot(discord.Client):
         self.qa_log, self.report_channel_id = qa_log, report_channel_id
         self.contacts, self.release = contacts, release      # 版本更新私信（见 release_notes）
         self._release_task: asyncio.Task | None = None
+        self.follows, self.schedules = follows, schedules
+        self._plan_tasks = None
         if watch_ui is not None:
             watch_ui.edit = self.edit_watch
             watch_ui.create_vod_room = self._create_vod_room
             watch_ui.create_tv_room = self._create_tv_room
+            watch_ui.create_schedule = self._create_schedule
 
     def hero_name(self, key: str) -> str:
         return self.names.get(key) or overfast.hero_name(key)
@@ -344,8 +363,11 @@ class MeeseeksBot(discord.Client):
             RequestButton.handler = self.watch_ui
             self.watch_ui.create_vod_room = self._create_vod_room
             self.watch_ui.create_tv_room = self._create_tv_room
-            # 一起看的搜索选单、「没有我想看的」/「我正在寻找这一部影视资源」按钮
-            self.add_dynamic_items(PickSelect, RequestButton)
+            self.watch_ui.create_schedule = self._create_schedule
+            FollowButton.handler = self
+            ScheduleButton.handler = self
+            # 一起看的搜索选单、「没有我想看的」/「我正在寻找这一部影视资源」按钮、追更和约片的按钮
+            self.add_dynamic_items(PickSelect, RequestButton, FollowButton, ScheduleButton)
 
     async def on_ready(self) -> None:
         log.info("Logged in to Discord as %s", self.user)
@@ -360,6 +382,14 @@ class MeeseeksBot(discord.Client):
         if self.watch_ui and not self._watch_ready:
             self._watch_ready = True
             await self.watch_ui.end_stale()
+        # 约片（每 SCHEDULE_TICK 秒看一次）和追更（每天 18:00）的后台任务，只启动一次
+        if self.watch_ui and self._plan_tasks is None:
+            self._plan_tasks = []
+            if self.schedules is not None:
+                self._plan_tasks.append(asyncio.create_task(self._schedule_loop()))
+            if self.follows is not None and self.progress is not None and self.vod_search is not None:
+                self._plan_tasks.append(asyncio.create_task(
+                    run_follow_daily(self.follows, self.progress, self.vod_search.search, self._post_follow)))
         # 版本更新私信：每次启动最多跑一次；每人每个版本只收一次（发过的记在 notify_contacts.json）
         if self.contacts is not None and self.release is not None and self._release_task is None:
             self._release_task = asyncio.create_task(self._announce_release())
@@ -475,6 +505,10 @@ class MeeseeksBot(discord.Client):
             await self._tv(message, arg)
         elif cmd in ("继续", "continue"):
             await self._continue(message, arg)
+        elif cmd in ("约", "schedule"):
+            await self._schedule(message, arg)
+        elif cmd in ("追更", "follow"):
+            await self._follow(message, arg)
         elif cmd in ("退订", "unsubscribe", "订阅", "subscribe"):
             await self._subscription(message, cmd in ("订阅", "subscribe"))
         elif cmd == "help":
@@ -864,8 +898,10 @@ class MeeseeksBot(discord.Client):
             log.info("Could not DM the host link for room %s to user %s", room.room_id, user.id)
             return False
 
-    async def _watch_search(self, message: discord.Message, arg: str, channels: Sequence[Channel] = ()) -> None:
-        """按片名搜影视；channels 是部分匹配的电视台，和影视结果放在同一个选单里（台在前）。"""
+    async def _watch_search(self, message: discord.Message, arg: str, channels: Sequence[Channel] = (),
+                            schedule_at: float | None = None) -> None:
+        """按片名搜影视；channels 是部分匹配的电视台，和影视结果放在同一个选单里（台在前）。
+        schedule_at 有值是约片：选中的不开房，约在那个时刻（见 _create_schedule）。"""
         ui, service = self.watch_ui, self._watch_service()
         channels = list(channels)
         if not service.search_enabled and not channels:
@@ -885,9 +921,12 @@ class MeeseeksBot(discord.Client):
                                 allowed_mentions=discord.AllowedMentions.none())
             return
         p = PendingSearch(result.token, message.author.id, arg, shows, message.channel.id, None,
-                          message, ui.clock(), channels=result.channels)
+                          message, ui.clock(), channels=result.channels, schedule_at=schedule_at)
+        header = search_header(arg, message.author.mention)
+        if schedule_at is not None:
+            header = f"📅 约 {when_text(schedule_at, time.time())}（悉尼时间）看哪一部？\n" + header
         try:
-            sent = await message.reply(search_header(arg, message.author.mention),
+            sent = await message.reply(header,
                                        view=build_pick_view(p, self.progress),
                                        embeds=build_pick_embeds(shows),
                                        allowed_mentions=discord.AllowedMentions.none())
@@ -978,6 +1017,252 @@ class MeeseeksBot(discord.Client):
         ui.cards.add(origin.channel.id, card.id)
         self._note_contact(origin.author, "watch")
         await set_status(f"已选择：📺 {channel.name}" + ("" if delivered else f"\n{HOST_LINK_FAILED}"))
+
+    # ---------------- 约片 ----------------
+    def schedule_text(self, s, now: float, footer: str | None = None) -> str:
+        people = " ".join(f"<@{u}>" for u in s.attendees) or "还没有人"
+        title = discord.utils.escape_markdown(s.show.title)
+        name = discord.utils.escape_markdown(s.creator_name)
+        foot = footer if footer is not None else ("开始前 5 分钟 @ 点了「我要来」的人，到点自动开房；"
+                                                  "绑定的电视会自己进房间。")
+        return (f"📅 **{name}** 约大家 **{when_text(s.at, now)}**（悉尼时间）一起看 **{title}**\n"
+                f"要来的（{len(s.attendees)}）：{people}\n{foot}")
+
+    async def _schedule(self, message: discord.Message, arg: str) -> None:
+        if self.schedules is None or self.watch_ui is None or not self._watch_service().search_enabled:
+            await message.reply(SCHEDULE_OFF)
+            return
+        arg = arg.strip()
+        none = discord.AllowedMentions.none()
+        if not arg:
+            items = self.schedules.in_channel(message.channel.id)
+            if not items:
+                await message.reply("这里还没有约定。\n" + SCHEDULE_USAGE, allowed_mentions=none)
+                return
+            now = time.time()
+            lines = [f"• **{when_text(s.at, now)}** {discord.utils.escape_markdown(s.show.title)}"
+                     f"（{discord.utils.escape_markdown(s.creator_name)} 约的，{len(s.attendees)} 人要来）" for s in items]
+            await message.reply("这里的约定（悉尼时间）：\n" + "\n".join(lines), allowed_mentions=none)
+            return
+        if arg.lower() in WATCH_HELP_ARGS:
+            await message.reply(SCHEDULE_USAGE, allowed_mentions=none)
+            return
+        try:
+            when = parse_when(arg, time.time())
+        except WhenError as e:
+            await message.reply(f"{e}。\n{SCHEDULE_USAGE}", allowed_mentions=none)
+            return
+        if when is None or not when.rest:
+            await message.reply(SCHEDULE_USAGE, allowed_mentions=none)
+            return
+        if len(self.schedules.in_channel(message.channel.id)) >= SCHEDULE_MAX:
+            await message.reply(f"这里已经有 {SCHEDULE_MAX} 个约定了，先取消一些再约。", allowed_mentions=none)
+            return
+        await self._watch_search(message, when.rest, schedule_at=when.at)
+
+    async def _create_schedule(self, p: PendingSearch, index: int) -> None:
+        """约片的选单选中了一部：记下约定，把选单消息改成约定消息（带「我要来」「取消约定」）。"""
+        show = p.shows[index]
+        now = time.time()
+        if p.schedule_at is None or p.schedule_at <= now:
+            await self._edit_search(p, "约的时间已经过了，重新约一次吧")
+            return
+        try:
+            s = self.schedules.add(p.channel_id, p.requester_id, p.origin_message.author.display_name, show,
+                                   p.schedule_at)
+        except ScheduleFull:
+            await self._edit_search(p, f"这里已经有 {SCHEDULE_MAX} 个约定了，先取消一些再约。")
+            return
+        if p.message_id is not None:
+            self.schedules.set_message(s.sched_id, p.message_id)
+        self._note_contact(p.origin_message.author, "watch")
+        embeds = build_pick_embeds([show], 1)
+        try:
+            channel = await self._channel(p.channel_id)
+            await channel.get_partial_message(p.message_id).edit(
+                content=self.schedule_text(s, now), embeds=embeds, view=build_schedule_view(s.sched_id),
+                allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            log.exception("Could not post the schedule message in channel %s", p.channel_id)
+
+    async def on_schedule(self, interaction: discord.Interaction, action: str, sched_id: str) -> None:
+        s = self.schedules.get(sched_id) if self.schedules is not None else None
+        if s is None:
+            await interaction.response.send_message("这个约定已经开始或者取消了", ephemeral=True)
+            return
+        now = time.time()
+        if action == "cancel":
+            if interaction.user.id != s.creator_id:
+                await interaction.response.send_message("只有发起人能取消约定", ephemeral=True)
+                return
+            self.schedules.remove(sched_id)
+            await interaction.response.edit_message(content=self.schedule_text(s, now, "❌ 已取消"), view=None,
+                                                    allowed_mentions=discord.AllowedMentions.none())
+            return
+        joined = self.schedules.toggle(sched_id, interaction.user.id)
+        await interaction.response.edit_message(content=self.schedule_text(s, now), view=build_schedule_view(sched_id),
+                                                allowed_mentions=discord.AllowedMentions.none())
+        self._note_contact(interaction.user, "watch")
+        try:
+            await interaction.followup.send("好，开始前 5 分钟会 @ 你" if joined else "已取消报名", ephemeral=True)
+        except discord.HTTPException:
+            pass
+
+    async def _schedule_loop(self) -> None:
+        await self.wait_until_ready()
+        while True:
+            try:
+                await self._schedule_tick(time.time())
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Schedule tick failed")
+            await asyncio.sleep(SCHEDULE_TICK)
+
+    async def _schedule_tick(self, now: float) -> None:
+        for s in self.schedules.to_remind(now):
+            self.schedules.mark_reminded(s.sched_id)
+            people = " ".join(f"<@{u}>" for u in s.attendees)
+            await self._plan_send(s.channel_id, f"⏰ 5 分钟后一起看 **{discord.utils.escape_markdown(s.show.title)}**"
+                                  + (f"：{people}" if people else ""), s.message_id, mention=True)
+        for s in self.schedules.due(now):
+            self.schedules.remove(s.sched_id)
+            if now - s.at > LATE_LIMIT:
+                await self._plan_edit(s, self.schedule_text(s, now, "⌛ 错过了（到点时 bot 不在线），重新约一次吧"))
+                continue
+            task = asyncio.create_task(self._open_schedule(s))
+            self._plan_tasks = (self._plan_tasks or []) + [task]
+            task.add_done_callback(lambda t: self._plan_tasks.remove(t) if t in self._plan_tasks else None)
+
+    async def _plan_send(self, channel_id: int, text: str, reply_to: int | None = None, mention: bool = False,
+                         view: discord.ui.View | None = None):
+        try:
+            channel = await self._channel(channel_id)
+            ref = (discord.MessageReference(message_id=reply_to, channel_id=channel_id, fail_if_not_exists=False)
+                   if reply_to else None)
+            kw = {"view": view} if view is not None else {}
+            return await channel.send(text, reference=ref, **kw, allowed_mentions=(
+                discord.AllowedMentions(users=True, roles=False, everyone=False) if mention
+                else discord.AllowedMentions.none()))
+        except discord.HTTPException:
+            log.exception("Could not post in channel %s", channel_id)
+            return None
+
+    async def _plan_edit(self, s, text: str) -> None:
+        if s.message_id is None:
+            return
+        try:
+            await self.edit_watch(s.channel_id, s.message_id, text, None)
+        except discord.HTTPException:
+            log.exception("Could not edit schedule message %s", s.message_id)
+
+    async def _open_schedule(self, s) -> None:
+        """到点：以发起人的名义开房（电视跟着发起人进来），发卡片、@ 要来的人，房主链接私信给发起人。"""
+        ui = self.watch_ui
+        title = discord.utils.escape_markdown(s.show.title)
+        try:
+            room = await self._watch_service().open_show(s.show, Creator(s.channel_id, s.creator_id, s.creator_name))
+        except ServiceError as e:
+            await self._plan_edit(s, self.schedule_text(s, time.time(), f"开房失败：{e.message}"))
+            await self._plan_send(s.channel_id, f"约好的 **{title}** 没开成：{e.message}", s.message_id)
+            return
+        except Exception:
+            log.exception("Could not open the scheduled room for %r", s.show.title)
+            await self._plan_send(s.channel_id, f"约好的 **{title}** 没开成，出错了", s.message_id)
+            return
+        delivered = False
+        try:
+            user = self.get_user(s.creator_id) or await self.fetch_user(s.creator_id)
+            delivered = await self._send_host_link(room, user)
+        except discord.HTTPException:
+            log.info("Could not find user %s for the scheduled room's host link", s.creator_id)
+        card = await self._plan_send(s.channel_id, card_text(room, ui.rooms.clock()), s.message_id,
+                                     view=build_watch_view(room, ui.public_url))
+        if card is None:
+            ui.rooms.close(room.room_id, "could not post the card")
+            return
+        room.message_id = card.id
+        ui.cards.add(s.channel_id, card.id)
+        people = " ".join(f"<@{u}>" for u in s.attendees)
+        await self._plan_send(s.channel_id, f"🎬 开始了，一起看 **{title}**" + (f"：{people}" if people else "")
+                              + ("" if delivered else f"\n{HOST_LINK_FAILED}"), card.id, mention=True)
+        await self._plan_edit(s, self.schedule_text(s, time.time(), "🎬 已开房，见下面的房间卡片"))
+
+    # ---------------- 追更 ----------------
+    async def _follow(self, message: discord.Message, arg: str) -> None:
+        if self.follows is None or self.progress is None or self.vod_search is None:
+            await message.reply(FOLLOW_OFF)
+            return
+        none = discord.AllowedMentions.none()
+        parts = arg.strip().split(maxsplit=1)
+        titles = followed_in(self.progress, message.channel.id, time.time())
+        if parts and parts[0].lower() in ("关", "off", "开", "on"):
+            if len(parts) < 2:
+                await message.reply(FOLLOW_USAGE, allowed_mentions=none)
+                return
+            on = parts[0].lower() in ("开", "on")
+            hit = self.follows.set_muted(message.channel.id, titles, parts[1], muted=not on)
+            if not hit:
+                await message.reply(f"这里近 30 天没有一起看过片名里带「{parts[1]}」的剧。", allowed_mentions=none)
+                return
+            names = "、".join(f"**{discord.utils.escape_markdown(t)}**" for t in hit)
+            await message.reply(f"好，{names} " + ("出新集时会在这里提醒。" if on else "不再提醒了。"),
+                                allowed_mentions=none)
+            return
+        if parts and parts[0].lower() not in WATCH_HELP_ARGS:
+            await message.reply(FOLLOW_USAGE, allowed_mentions=none)
+            return
+        if not titles:
+            await message.reply("这里近 30 天还没有一起看过剧。一起看过的剧出了新集，每天 18:00（悉尼时间）会在这里提醒。",
+                                allowed_mentions=none)
+            return
+        lines = []
+        for key, t in titles.items():
+            f = self.follows.get(message.channel.id, key)
+            lines.append(f"• {discord.utils.escape_markdown(t)}" + ("（已关）" if f is not None and f.muted else ""))
+        await message.reply("这里追着的剧（近 30 天一起看过的，每天 18:00 悉尼时间查一次新集）：\n" + "\n".join(lines)
+                            + "\n" + FOLLOW_USAGE, allowed_mentions=none)
+
+    async def _post_follow(self, f, show, old: int, new: int) -> bool:
+        text = f"🆕 **{discord.utils.escape_markdown(show.title)}** 更新了：{new_names(show, old, new)}"
+        await self.wait_until_ready()
+        return await self._plan_send(f.channel_id, text, view=build_follow_view(f.token)) is not None
+
+    async def on_follow(self, interaction: discord.Interaction, token: str) -> None:
+        f = self.follows.by_token(token) if self.follows is not None else None
+        ui = self.watch_ui
+        if f is None or f.show is None or ui is None:
+            await interaction.response.send_message(FOLLOW_GONE, ephemeral=True)
+            return
+        open_room = next((r for r in ui.rooms.active() if r.channel_id == f.channel_id and r.video.vod is not None
+                          and r.video.vod.show.key == f.show.key), None)
+        if open_room is not None:
+            await interaction.response.send_message(
+                f"这一部已经有房间了：{ui.public_url}/r/{open_room.room_id}", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        user = interaction.user
+        try:
+            room = await self._watch_service().create_vod(
+                f.show, Creator(f.channel_id, user.id, user.display_name), f.line, f.episode)
+        except ServiceError as e:
+            await interaction.followup.send(e.message, ephemeral=True)
+            return
+        except Exception:
+            log.exception("Could not open a room from a follow update for %r", f.show.title)
+            await interaction.followup.send("出错了，请稍后再试", ephemeral=True)
+            return
+        delivered = await self._send_host_link(room, user, interaction)
+        card = await self._plan_send(f.channel_id, card_text(room, ui.rooms.clock()),
+                                     getattr(interaction.message, "id", None), view=build_watch_view(room, ui.public_url))
+        if card is None:
+            ui.rooms.close(room.room_id, "could not post the card")
+            return
+        room.message_id = card.id
+        ui.cards.add(f.channel_id, card.id)
+        self._note_contact(user, "watch")
+        if not delivered:
+            await self._plan_send(f.channel_id, HOST_LINK_FAILED, card.id)
 
     async def _edit_search(self, p: PendingSearch, text: str) -> None:
         """改搜索结果消息（去掉选单），尽力而为：失败只记日志。"""
@@ -1416,7 +1701,7 @@ async def main() -> None:
     # 一起看：设置了 WATCH_PUBLIC_URL（网页的公网地址）才启用
     watch_url = os.environ.get("WATCH_PUBLIC_URL", "").strip().rstrip("/")
     watch_ui = watch_sources = watch_server = vod_search = progress = tv_table = tv_session = watch_service = None
-    watch_rooms = watch_requests = tv_devices = None
+    watch_rooms = watch_requests = tv_devices = follows = schedules = None
     if watch_url:
         sessdata = os.environ.get("BILIBILI_SESSDATA", "").strip()
         if not sessdata:
@@ -1472,6 +1757,8 @@ async def main() -> None:
         # 搜索和开房：bot 和 App 的接口共用一个
         watch_service = WatchService(watch_rooms, watch_server, watch_sources, vod_search, tv_table, progress,
                                      watch_requests)
+        follows = FollowStore(state_dir / "watch_follow.json")             # 追更：每部剧上次查到几集
+        schedules = ScheduleStore(state_dir / "watch_schedules.json")     # 约片：还没开始的约定
         # App 的 /api/* 和 Universal Links 用的 AASA（WATCH_APPLE_APP_ID 例如 ABCDE12345.au.com.pigdogie.watch）
         apple_app_id = os.environ.get("WATCH_APPLE_APP_ID", "").strip() or None
         setup_api(watch_server.app, watch_service, app_users, watch_url, watch_server._geo_block, apple_app_id)
@@ -1498,7 +1785,8 @@ async def main() -> None:
                       announce_desk=announce_desk, watch_ui=watch_ui, watch_sources=watch_sources,
                       vod_search=vod_search, watch_server=watch_server, progress=progress, tv_table=tv_table,
                       qa_log=QaLog(state_dir / "qa_log.jsonl"), report_channel_id=int(report) if report else None,
-                      watch_service=watch_service, contacts=contacts, release=releases[0] if releases else None)
+                      watch_service=watch_service, contacts=contacts, release=releases[0] if releases else None,
+                      follows=follows, schedules=schedules)
     patch_feed.icons = HeroEmojis(bot).for_patch     # 补丁摘要里英雄名旁边的头像
     if watch_server is not None:
         watch_server.channel_name = lambda cid: getattr(bot.get_channel(cid), "name", None)   # 管理后台显示频道名

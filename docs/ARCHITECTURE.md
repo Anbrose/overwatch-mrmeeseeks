@@ -14,6 +14,8 @@
 | `server/herodata.py` | 英雄数据：从 Wiki 抓取、缓存到 JSON、定时刷新、按中英文名查英雄 |
 | `server/damage.py` | 伤害衰减、护甲/护盾、爆头倍率、几枪击杀（纯函数） |
 | `server/hero_qa.py` | 英雄问答：Claude tool use 循环，数字只来自上面两个模块和 `matchups.py` |
+| `server/watch_schedule.py` | 约片：从文本开头解析时间（悉尼时间，`今晚8点`、`明天20:30`、`周六晚上9点`…）、约定存盘（`STATE_DIR/watch_schedules.json`，整部 Show 存进去，到点不用再搜）；提醒、开房由 bot 的 `_schedule_loop` 每 20 秒看一次 |
+| `server/watch_follow.py` | 追更：频道近 30 天有进度的剧，每天悉尼 18:00 搜一遍，集数变多就让 bot 发提醒（`STATE_DIR/watch_follow.json` 记集数、开关、按钮要开的那一集） |
 | `server/release_notes.py` | 版本更新私信：读 `server/release_notes.json`（最新的在最前面），新版启动后把最前面那条私信给收件人名单（`STATE_DIR/notify_contacts.json`：私信过 bot、在 Discord 开过一起看房间、求过片、绑过电视的人；第一次从私信汇报频道的历史里补）；每版每人只发一次，`退订` / `订阅` |
 | `server/qa_log.py` | 英雄问答记录（`STATE_DIR/qa_log.jsonl`，私信和频道的都记）和私信汇报文案（`QA_REPORT_CHANNEL_ID`：私信问答和其他私信指令；频道里的问答不汇报） |
 | `server/matchups.py` | 英雄对位（克制）数据：从 counterwatch.gg 抓取、缓存、每日刷新 |
