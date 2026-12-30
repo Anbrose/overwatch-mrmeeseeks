@@ -106,7 +106,8 @@ class Env:
         return d["user"]["id"], {"Authorization": f"Bearer {token}"}
 
 
-async def make(apple_app_id=None, reqs=None, table=None, geo=None, blocks=None, shows=None):
+async def make(apple_app_id=None, reqs=None, table=None, geo=None, blocks=None, shows=None,
+               open_access=False):
     rooms = RoomManager()
     users = AppUserStore(None)
     progress = ProgressStore(None)
@@ -115,7 +116,7 @@ async def make(apple_app_id=None, reqs=None, table=None, geo=None, blocks=None, 
                                 requests=reqs)
     svc = WatchService(rooms, FakePrep(), None, FakeVodSearch([show()] if shows is None else shows),
                        table if table is not None else FakeTable(), progress, reqs)
-    setup_api(server.app, svc, users, PUBLIC, server._geo_block, apple_app_id)
+    setup_api(server.app, svc, users, PUBLIC, server._geo_block, apple_app_id, open_access=open_access)
     client = TestClient(TestServer(server.app))
     await client.start_server()
     return Env(client, server, rooms, users, svc, reqs, progress)
@@ -159,7 +160,7 @@ async def test_api_redeem_and_me():
         check("redeem：200 返回 token 和 name", r.status == 200 and body["name"] == "小明" and len(body["token"]) > 20
               and set(body) == {"token", "name"})
         r = await env.client.get("/api/me", headers={"Authorization": f"Bearer {body['token']}"})
-        check("/api/me 返回 name", r.status == 200 and await r.json() == {"name": "小明"})
+        check("/api/me 返回 name", r.status == 200 and await r.json() == {"name": "小明", "guest": False})
         r = await env.client.post("/api/auth/redeem", json={"code": d["invite_code"]})
         check("邀请码只能用一次：400 invalid_code", await err_of(r) == (400, "invalid_code", "邀请码不对或已过期"))
 
@@ -499,6 +500,60 @@ async def test_aasa():
         await env.client.close()
 
 
+async def test_api_open_access_off():
+    env = await make()
+    try:
+        for path in ("/api/me", "/api/search?q=x"):
+            r = await env.client.get(path)
+            check(f"开放访问关着，不带头 {path}：401", (await err_of(r))[:2] == (401, "unauthorized"))
+        r = await env.client.post("/api/rooms", json={"search": "x", "kind": "vod", "index": 0})
+        check("开放访问关着，不带头开房：401", (await err_of(r))[:2] == (401, "unauthorized"))
+    finally:
+        await env.client.close()
+
+
+async def test_api_open_access_on():
+    reqs = RequestStore(None)
+    env = await make(reqs=reqs, open_access=True)
+    try:
+        r = await env.client.get("/api/me")
+        check("开放访问：不带头 /api/me 是访客", r.status == 200
+              and await r.json() == {"name": "App 访客", "guest": True})
+        r = await env.client.get("/api/me", headers={"Authorization": ""})
+        check("开放访问：空的 Authorization 头也是访客", r.status == 200 and (await r.json())["guest"] is True)
+
+        env.progress.record("app:guest", "k1", Progress("绝命毒师 第一季", 0, 100.0, 1.0))
+        r = await env.client.get("/api/search", params={"q": "绝命毒师"})
+        s = await r.json()
+        check("访客能搜索，进度记在 app:guest", r.status == 200 and len(s["shows"]) == 1
+              and s["shows"][0]["seen"] == "上次看到第 1 集")
+        r = await env.client.post("/api/rooms", json={"search": s["token"], "kind": "vod", "index": 0})
+        room = env.rooms.get((await r.json()).get("room_id"))
+        check("访客能开房：app_user 是 guest", r.status == 201 and room.app_user == "guest"
+              and room.channel_id == 0 and room.creator_id == 0 and room.creator_name == "App 访客")
+        r = await env.client.post("/api/requests", json={"query": "老友记", "kind": "miss"})
+        d = await r.json()
+        rec = reqs.all()[-1] if reqs.all() else None
+        check("访客能求片：记在 app:guest", r.status == 200 and d["status"] == "ok"
+              and rec.user_id == "app:guest" and rec.channel_id == 0)
+
+        for header in ("Bearer nope", "Bearer ", "Basic abc"):
+            r = await env.client.get("/api/me", headers={"Authorization": header})
+            check(f"开放访问：带了头 {header!r} 但无效，仍然 401", (await err_of(r))[:2] == (401, "unauthorized"))
+        uid, auth = await env.login("小明")
+        r = await env.client.get("/api/me", headers=auth)
+        check("开放访问：真令牌是自己的账号", r.status == 200
+              and await r.json() == {"name": "小明", "guest": False})
+        env.users.revoke(uid)
+        r = await env.client.get("/api/me", headers=auth)
+        check("开放访问：作废的令牌仍然 401", (await err_of(r))[:2] == (401, "unauthorized"))
+
+        check("访客不进用户表和后台列表", [u.id for u in env.users.all()] == [uid]
+              and [u["id"] for u in env.server.admin_snapshot()["app_users"]] == [uid])
+    finally:
+        await env.client.close()
+
+
 async def main():
     await test_api_requires_token()
     await test_api_redeem_and_me()
@@ -514,6 +569,8 @@ async def main():
     await test_api_request_shares_discord_quota()
     await test_api_geo_blocked()
     await test_aasa()
+    await test_api_open_access_off()
+    await test_api_open_access_on()
 
 
 if __name__ == "__main__":

@@ -120,12 +120,12 @@
 
 ### App 接口
 
-iOS App 调 `server/watch_api.py`，和网页共用 `watch_server` 的 aiohttp 应用和 GeoIP 拦截（被拦的请求返回 403 `blocked`）。返回都是 JSON，出错统一 `{"error": 英文代码, "message": 中文}`。除了兑换、查房间和 AASA，都要 `Authorization: Bearer <令牌>`，否则 401 `unauthorized`。
+iOS App 调 `server/watch_api.py`，和网页共用 `watch_server` 的 aiohttp 应用和 GeoIP 拦截（被拦的请求返回 403 `blocked`）。返回都是 JSON，出错统一 `{"error": 英文代码, "message": 中文}`。除了兑换、查房间和 AASA，都要 `Authorization: Bearer <令牌>`，否则 401 `unauthorized`。`WATCH_APP_OPEN=1`（默认关）时，不带 `Authorization` 头的请求按内置访客（id `guest`，不写进用户表）处理，带了无效令牌仍是 401；风险是任何人都能搜索、开房、求片。
 
 | 路由 | 说明 |
 |---|---|
 | `POST /api/auth/redeem` | `{"code"}` 换 `{"token", "name"}`；码不对 400 `invalid_code`；同一 IP 失败 10 次锁 15 分钟（429） |
-| `GET /api/me` | `{"name"}` |
+| `GET /api/me` | `{"name", "guest"}`，`guest` 只有开放访问的访客是 `true` |
 | `GET /api/search?q=` | `{"token", "channels", "shows"}`：`channels` 是台名候选，`shows` 是影视结果（带 `seen` 上次看到哪）。这里的 `token` 是搜索会话，给 `POST /api/rooms` 用，不是登录令牌 |
 | `POST /api/rooms` | `{"search", "kind": "vod"\|"tv", "index"}` → 201 `{"room_id", "title", "public_url", "host_url"}` |
 | `GET /api/rooms/{room_id}` | 不要令牌：`{"room_id", "title", "source"}`，不含成员和房主密钥 |

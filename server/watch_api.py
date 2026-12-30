@@ -4,7 +4,7 @@
 - POST /api/auth/redeem {"code"}             邀请码换令牌 → {"token", "name"}；码不对 400 invalid_code；
                                               同一 IP 在最近 REDEEM_LOCK_SECONDS 秒内失败满 REDEEM_MAX_FAILURES 次就被拒（429），
                                               直到最早的失败滑出窗口（滑动窗口，不是固定锁一段时间）
-- GET  /api/me                                → {"name"}
+- GET  /api/me                                → {"name", "guest"}
 - GET  /api/search?q=                         → {"token", "channels": [{index, name}], "shows": [{index, title, year,
                                               type_name, episode_count, pic, seen}]}；台名精确匹配也只放进 channels
 - POST /api/rooms {"search", "kind": "vod"|"tv", "index"}   → 201 {"room_id", "title", "public_url", "host_url"}
@@ -13,6 +13,8 @@
 - GET  /.well-known/apple-app-site-association   WATCH_APPLE_APP_ID 没设时 404
 
 除了 redeem、查房间和 AASA，都要 Authorization: Bearer <token>，否则 401 unauthorized。
+开放访问（WATCH_APP_OPEN=1，默认关）时，不带 Authorization 头的请求按内置访客（id "guest"，不写进用户表）处理；
+带了头的照常验证，令牌不对仍然 401。
 被 GeoIP 拦截的请求一律 403 blocked。令牌、邀请码、房主链接不写日志。
 """
 from __future__ import annotations
@@ -45,6 +47,8 @@ INTERNAL_ERROR = "出错了，请稍后再试"
 REQUEST_KIND = {"miss": KIND_NOT_LISTED, "want": KIND_NO_RESULTS}      # 同 watch_ui.REQUEST_KIND
 ROOM_KINDS = ("vod", "tv")
 NO_STORE = {"Cache-Control": "no-store"}
+GUEST_ID = "guest"
+GUEST_NAME = "App 访客"
 
 
 def _json(data, status: int = 200) -> web.Response:
@@ -66,12 +70,13 @@ def _is_int(v) -> bool:
 class WatchAPI:
     def __init__(self, service: WatchService, users: AppUserStore, public_url: str,
                  geo_block: Callable[[web.Request, str], dict | None], apple_app_id: str | None = None,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time, open_access: bool = False):
         self.service, self.users = service, users
         self.public_url = public_url.rstrip("/")
         self.geo_block = geo_block
         self.apple_app_id = apple_app_id or None
         self.clock = clock
+        self.open_access = open_access
         self._redeem_failures: dict[str, list[float]] = {}     # ip -> 最近失败时间
 
     def register(self, app: web.Application) -> None:
@@ -112,6 +117,8 @@ class WatchAPI:
 
     def _user(self, request: web.Request) -> AppUser | None:
         header = request.headers.get("Authorization", "")
+        if self.open_access and not header:
+            return AppUser(GUEST_ID, GUEST_NAME, None, None, 0.0)      # 只在内存里现造，不进 AppUserStore
         scheme, _, token = header.partition(" ")
         if scheme.lower() != "bearer" or not token.strip():
             return None
@@ -162,7 +169,8 @@ class WatchAPI:
         return _json({"token": token, "name": user.name})
 
     async def _me(self, request: web.Request, user: AppUser) -> web.StreamResponse:
-        return _json({"name": user.name})
+        # 真实用户的 id 是 8 位随机串，不会和 "guest" 撞上
+        return _json({"name": user.name, "guest": user.id == GUEST_ID})
 
     # ---------------- 搜索、开房 ----------------
     async def _search(self, request: web.Request, user: AppUser) -> web.StreamResponse:
@@ -244,8 +252,12 @@ class WatchAPI:
 
 
 def setup_api(app: web.Application, service: WatchService, users: AppUserStore, public_url: str,
-              geo_block: Callable[[web.Request, str], dict | None], apple_app_id: str | None) -> WatchAPI:
+              geo_block: Callable[[web.Request, str], dict | None], apple_app_id: str | None,
+              open_access: bool = False) -> WatchAPI:
     """在 app 上注册 /api/* 和 AASA 路由（要在服务器启动前调用）。"""
-    api = WatchAPI(service, users, public_url, geo_block, apple_app_id)
+    api = WatchAPI(service, users, public_url, geo_block, apple_app_id, open_access=open_access)
+    if open_access:
+        log.warning("WATCH_APP_OPEN is on: anyone can use the app API without an invite code "
+                    "(search, open rooms, send requests)")
     api.register(app)
     return api
