@@ -343,6 +343,7 @@ journalctl -u mrmeeseeks -f      # 查看日志
 | `WATCH_TV_LISTS` | 否 | 见说明 | 电视直播用的公开 IPTV 列表（m3u 地址），逗号分隔，靠前的优先。不设置时用默认的三个：`https://raw.githubusercontent.com/Guovin/iptv-api/gd/output/ipv4/result.m3u`、`https://raw.githubusercontent.com/iptv-org/iptv/master/streams/cn.m3u`、`https://raw.githubusercontent.com/suxuang/myIPTV/main/ipv4.m3u`；设成空字符串则关闭电视直播（`一起看 <名字>` 只搜影视）。见下方「电视直播」 |
 | `WATCH_MAX_TV_ROOMS` | 否 | `2` | 同时存在的电视直播房间上限（服务器转发，占出口带宽） |
 | `WATCH_APPLE_APP_ID` | 否 | 空 | 一起看 iOS App 的 Universal Links：Apple Team ID 加 Bundle ID，如 `ABCDE12345.au.com.pigdogie.watch`。设了之后 `/.well-known/apple-app-site-association` 才返回 JSON；留空返回 404，App 的接口不受影响。见下方「iOS App」 |
+| `WATCH_APP_OPEN` | 否 | 空（关） | 设成 `1`（或 `true` / `yes`）时一起看 App 不用邀请码。风险：任何能访问服务器的人（仍受地区限制）都能搜索、开房、提交求片。见下方「iOS App」 |
 | `HERO_DATA_PATH` | 否 | `server/herodata/heroes.json` | 英雄数据缓存文件。Docker 部署时位于 `herodata` 卷 |
 | `HERO_REFRESH_HOURS` | 否 | `24` | 每隔多少小时刷新英雄数据（Overwatch Wiki）和对位数据（counterwatch.gg）；对位数据缓存在同一目录的 `matchups.json` |
 | `QA_REPORT_CHANNEL_ID` | 否 | 空 | 私信汇报频道的 ID：私信里的英雄问答（谁问的、问题、回答或没答的原因）和其他指令发到这个频道，bot 要有发消息权限；留空不汇报。不管设不设，所有英雄问答（私信和频道里 @ 的）都会记进 `STATE_DIR/qa_log.jsonl`（一行一条 JSON：时间、私信/频道、用户、问题、结果、回答；超过 20 MB 改名成 `.1`），日后排查用 |
@@ -490,6 +491,7 @@ python client\client.py --help
 除了 Discord，一起看还有一个自用的 iOS App（TestFlight 内部测试，不上 App Store）。App 和 Discord 共用同一套搜索、开房逻辑（`server/watch_service.py`），App 通过 `/api/*` 访问同一个服务器。
 
 - **邀请码**：在管理后台「App 用户」一栏填名字，点「新建并生成邀请码」。Discord 用户 ID 和频道 ID 可以不填（不关联 Discord 也能完整使用 App）；要填就两个都填，只填一个会被拒绝。关联与否的区别：房主找回对所有 App 用户都一样（房主链接可以反复找回房主）；关联了，续看进度记在这个频道里、求片次数按 Discord 用户 ID 计，和 Discord 共用；没关联，续看进度和求片次数都按这个 App 用户单独记（键为 `app:<用户 id>`），进度只有他自己在 App 里看得到，求片每日上限和 Discord 用户相同。邀请码 8 位、7 天内有效、只能用一次，只在生成时显示一次；「重新邀请」会让旧邀请码失效，「作废」会让令牌和邀请码一起失效。用户在 App 里输入邀请码换到令牌，之后请求都带 `Authorization: Bearer <令牌>`。每人只有一个有效令牌，重新兑换会让旧令牌失效。服务器只存令牌和邀请码的 SHA-256 摘要（`STATE_DIR/watch_app_users.json`），不存明文，也不写日志。同一 IP 在最近 15 分钟内兑换失败满 10 次就会被拒绝（滑动窗口：最早的失败滑出 15 分钟后即可再试）。
+- **开放访问**（默认关）：在服务器 `.env` 设 `WATCH_APP_OPEN=1` 并重启后，不带 `Authorization` 头的 `/api/*` 请求按内置访客「App 访客」处理（不写进用户表，后台列表里看不到；所有访客共用一份续看进度和求片次数）。带了令牌的照常验证，令牌无效或已作废仍返回 401。**风险：任何能访问服务器的人（仍受地区限制）都能搜索、开房、提交求片**，只适合临时跑通。
 - **接口**（出错统一 `{"error": 英文代码, "message": 中文提示}`；被地区限制拦住的返回 403 `blocked`）：
   - `POST /api/auth/redeem`：邀请码换令牌
   - `GET /api/me`：当前用户

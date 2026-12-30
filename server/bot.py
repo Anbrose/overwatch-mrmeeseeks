@@ -1761,7 +1761,10 @@ async def main() -> None:
         schedules = ScheduleStore(state_dir / "watch_schedules.json")     # 约片：还没开始的约定
         # App 的 /api/* 和 Universal Links 用的 AASA（WATCH_APPLE_APP_ID 例如 ABCDE12345.au.com.pigdogie.watch）
         apple_app_id = os.environ.get("WATCH_APPLE_APP_ID", "").strip() or None
-        setup_api(watch_server.app, watch_service, app_users, watch_url, watch_server._geo_block, apple_app_id)
+        # WATCH_APP_OPEN=1：App 不用邀请码，不带令牌的请求按访客处理（默认关）
+        app_open = os.environ.get("WATCH_APP_OPEN", "").strip().lower() in ("1", "true", "yes")
+        setup_api(watch_server.app, watch_service, app_users, watch_url, watch_server._geo_block, apple_app_id,
+                  open_access=app_open)
         log.info("Watch together enabled at %s (max quality %s); admin dashboard at %s/admin (WATCH_ADMIN_KEY %s, "
                  "WATCH_ADMIN_PASSWORD %s)", watch_url, quality, watch_url,
                  "set" if os.environ.get("WATCH_ADMIN_KEY", "").strip() else f"unset: generated key in {state_dir / 'watch_admin_key'}",
