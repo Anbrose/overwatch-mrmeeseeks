@@ -497,6 +497,7 @@ python client\client.py --help
   - `GET /api/me`：当前用户
   - `GET /api/search?q=`：按片名 / 台名搜索
   - `POST /api/rooms`：按搜索结果开房，返回房间公开链接和房主链接
+  - `GET /api/episodes`、`POST /api/downloads`：离线下载（一个人看）用的选集表，和一集的播放列表加密钥，不开房间
   - `GET /api/rooms/{room_id}`：房间标题和片源（不需要令牌，不返回成员和房主密钥）
   - `POST /api/requests`：「没有我想看的」/「我正在寻找这一部影视资源」，每日限额和 Discord 共用
   - `GET /.well-known/apple-app-site-association`：Universal Links 用，需要设置 `WATCH_APPLE_APP_ID`

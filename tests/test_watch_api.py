@@ -4,6 +4,7 @@
 运行：python tests/test_watch_api.py
 """
 import asyncio
+import base64
 import ipaddress
 import json
 import os
@@ -18,6 +19,7 @@ sys.path.insert(0, os.path.join(ROOT, "server"))
 from app_users import AppUserStore  # noqa: E402
 from geoip import BLOCKED_MSG, BlockLog, GeoDB  # noqa: E402
 from tv_channels import Candidate, Channel, Match  # noqa: E402
+from vod_playlist import PlaylistError, rewrite_media  # noqa: E402
 from vod_search import Episode, Line, Show  # noqa: E402
 from watch_progress import Progress, ProgressStore, seen_text  # noqa: E402
 from watch_requests import KIND_NOT_LISTED, RequestStore  # noqa: E402
@@ -554,6 +556,158 @@ async def test_api_open_access_on():
         await env.client.close()
 
 
+# 正片 + 一段广告（目录不同、很短、自带密钥）+ 换了密钥的正片：广告的密钥不该出现在下载结果里
+M3U8 = """#EXTM3U
+#EXT-X-KEY:METHOD=AES-128,URI="https://k.example.com/main1.key"
+#EXTINF:100,
+s0.ts
+#EXT-X-DISCONTINUITY
+#EXTINF:5,
+#EXT-X-KEY:METHOD=AES-128,URI="https://k.example.com/ad.key"
+https://ad.example.com/x/ad.ts
+#EXT-X-DISCONTINUITY
+#EXT-X-KEY:METHOD=AES-128,URI="https://k.example.com/main2.key"
+#EXTINF:200,
+s1.ts
+#EXT-X-ENDLIST
+"""
+KEYS = {"https://k.example.com/main1.key": b"A" * 16, "https://k.example.com/main2.key": bytes(range(16))}
+
+
+class FakeDownloadPrep(FakePrep):
+    def __init__(self):
+        self.playlist_error = self.key_error = False
+        self.hold = None                       # 设成 Event 就让 prepare_vod 等它
+        self.started = asyncio.Event()
+        self.prepared, self.fetched = [], []
+
+    async def prepare_vod(self, show, episode, start_line=0, resume=None):
+        self.prepared.append((show.key, episode, start_line))
+        self.started.set()
+        if self.hold is not None:
+            await self.hold.wait()
+        if self.playlist_error:
+            raise PlaylistError("这一集暂时没有能播的片源", "来源1：超时")
+        return None, rewrite_media(M3U8, "https://a.example.com/v/index.m3u8")
+
+    async def fetch_vod_key(self, url):
+        self.fetched.append(url)
+        if self.key_error:
+            raise PlaylistError("这一集暂时没有能播的片源", "密钥 HTTP 403（k.example.com）")
+        return KEYS[url]
+
+
+async def search_token(env, auth=None):
+    r = await env.client.get("/api/search", params={"q": "绝命毒师"}, headers=auth or {})
+    return (await r.json())["token"]
+
+
+async def test_api_episodes():
+    env = await make()
+    try:
+        _, auth = await env.login()
+        token = await search_token(env, auth)
+        r = await env.client.get("/api/episodes", params={"search": token, "index": "0"}, headers=auth)
+        check("episodes：列出序号和名字", r.status == 200 and await r.json() == {
+            "title": "绝命毒师 第一季",
+            "episodes": [{"index": i, "name": f"第 {i + 1} 集"} for i in range(3)]})
+        for params in ({"search": token, "index": "1"}, {"search": token, "index": "-1"},
+                       {"search": token, "index": "x"}, {"search": token}, {"index": "0"}):
+            r = await env.client.get("/api/episodes", params=params, headers=auth)
+            check(f"episodes 参数不对 {sorted(params)} {params.get('index')!r}：400",
+                  (await err_of(r))[:2] == (400, "bad_request"))
+        r = await env.client.get("/api/episodes", params={"search": "nope", "index": "0"}, headers=auth)
+        check("episodes 搜索过期：410", (await err_of(r))[:2] == (410, "search_expired"))
+        r = await env.client.get("/api/episodes", params={"search": token, "index": "0"})
+        check("episodes 不带令牌：401", (await err_of(r))[:2] == (401, "unauthorized"))
+        r = await env.client.post("/api/downloads", json={"search": token, "index": 0, "episode": 0})
+        check("downloads 不带令牌：401", (await err_of(r))[:2] == (401, "unauthorized"))
+    finally:
+        await env.client.close()
+
+
+async def test_api_download():
+    env = await make()
+    prep = env.svc.server = FakeDownloadPrep()
+    try:
+        _, auth = await env.login()
+        token = await search_token(env, auth)
+        body = {"search": token, "index": 0, "episode": 1}
+        rooms = len(env.rooms.rooms)
+        r = await env.client.post("/api/downloads", json=body, headers=auth)
+        d = await r.json()
+        check("download：200 和字段", r.status == 200
+              and set(d) == {"title", "episode_name", "duration", "playlist", "keys"}
+              and d["title"] == "绝命毒师 第一季" and d["episode_name"] == "第 2 集" and d["duration"] == 300.0
+              and prep.prepared == [("k1", 1, 0)])
+        check("download：密钥是 key0/key1，广告和它的密钥去掉了，片段是绝对地址",
+              'URI="key0"' in d["playlist"] and 'URI="key1"' in d["playlist"] and "key2" not in d["playlist"]
+              and "ad.ts" not in d["playlist"] and "https://a.example.com/v/s1.ts" in d["playlist"]
+              and "https://k.example.com" not in d["playlist"])
+        check("download：keys 按序号解出来是对应的密钥，不取广告密钥",
+              [base64.b64decode(k) for k in d["keys"]] == list(KEYS.values()) and sorted(prep.fetched) == sorted(KEYS))
+        check("download：不开房间", len(env.rooms.rooms) == rooms == 0)
+
+        for bad in ({**body, "episode": 3}, {**body, "episode": -1}, {**body, "episode": "1"},
+                    {**body, "episode": True}, {**body, "index": 1}, {**body, "index": 0.0},
+                    {"search": token, "index": 0}, {**body, "search": 5}, [1]):
+            r = await env.client.post("/api/downloads", json=bad, headers=auth)
+            check(f"download 请求不对 {bad!r}：400"[:80], (await err_of(r))[:2] == (400, "bad_request"))
+        r = await env.client.post("/api/downloads", json={**body, "search": "nope"}, headers=auth)
+        check("download 搜索过期：410", (await err_of(r))[:2] == (410, "search_expired"))
+
+        prep.playlist_error = True
+        r = await env.client.post("/api/downloads", json=body, headers=auth)
+        check("download 没有能播的线路：502 playlist_failed", await err_of(r)
+              == (502, "playlist_failed", "这一集暂时没有能播的片源（来源1：超时）"))
+        prep.playlist_error, prep.key_error = False, True
+        r = await env.client.post("/api/downloads", json=body, headers=auth)
+        check("download 密钥取不到：502 中文提示", await err_of(r)
+              == (502, "playlist_failed", "这一集的解密密钥取不到，暂时下载不了，请稍后再试"))
+        prep.key_error = False
+        r = await env.client.post("/api/downloads", json=body, headers=auth)
+        check("download 出错后名额放开", r.status == 200)
+    finally:
+        await env.client.close()
+
+
+async def test_api_download_busy():
+    env = await make()
+    prep = env.svc.server = FakeDownloadPrep()
+    try:
+        _, auth = await env.login()
+        _, other = await env.login_unlinked()
+        body = {"search": await search_token(env, auth), "index": 0, "episode": 0}
+        prep.hold = asyncio.Event()
+        first = asyncio.create_task(env.client.post("/api/downloads", json=body, headers=auth))
+        await asyncio.wait_for(prep.started.wait(), 5)
+        r = await env.client.post("/api/downloads", json=body, headers=auth)
+        check("同一用户第二个下载请求：429 busy", await err_of(r) == (429, "busy", "上一集还在准备，请稍等"))
+        prep.started.clear()
+        second = asyncio.create_task(env.client.post("/api/downloads", json=body, headers=other))
+        await asyncio.wait_for(prep.started.wait(), 5)
+        check("别的用户不受影响", len(prep.prepared) == 2)
+        prep.hold.set()
+        check("两个请求都完成", (await first).status == 200 and (await second).status == 200)
+        r = await env.client.post("/api/downloads", json=body, headers=auth)
+        check("完成后可以再下", r.status == 200)
+    finally:
+        await env.client.close()
+
+
+async def test_api_download_guest():
+    env = await make(open_access=True)
+    env.svc.server = FakeDownloadPrep()
+    try:
+        token = await search_token(env)
+        r = await env.client.get("/api/episodes", params={"search": token, "index": "0"})
+        check("访客能看选集", r.status == 200)
+        r = await env.client.post("/api/downloads", json={"search": token, "index": 0, "episode": 0})
+        check("访客能下载", r.status == 200 and len((await r.json())["keys"]) == 2)
+    finally:
+        await env.client.close()
+
+
 async def main():
     await test_api_requires_token()
     await test_api_redeem_and_me()
@@ -571,6 +725,10 @@ async def main():
     await test_aasa()
     await test_api_open_access_off()
     await test_api_open_access_on()
+    await test_api_episodes()
+    await test_api_download()
+    await test_api_download_busy()
+    await test_api_download_guest()
 
 
 if __name__ == "__main__":

@@ -128,6 +128,8 @@ iOS App 调 `server/watch_api.py`，和网页共用 `watch_server` 的 aiohttp �
 | `GET /api/me` | `{"name", "guest"}`，`guest` 只有开放访问的访客是 `true` |
 | `GET /api/search?q=` | `{"token", "channels", "shows"}`：`channels` 是台名候选，`shows` 是影视结果（带 `seen` 上次看到哪）。这里的 `token` 是搜索会话，给 `POST /api/rooms` 用，不是登录令牌 |
 | `POST /api/rooms` | `{"search", "kind": "vod"\|"tv", "index"}` → 201 `{"room_id", "title", "public_url", "host_url"}` |
+| `GET /api/episodes?search=&index=` | 离线下载选集：`{"title", "episodes": [{"index", "name"}]}`，`index` 是 `shows` 里的序号（台不能下载） |
+| `POST /api/downloads` | `{"search", "index", "episode"}` → `{"title", "episode_name", "duration", "playlist", "keys"}`，不开房间。`playlist` 是去广告后的 m3u8（片段为绝对地址），`key{n}` 对应 base64 的 `keys[n]`；同一用户同时只能准备一集（429 `busy`），没有能播的线路或密钥取不到 502 `playlist_failed` |
 | `GET /api/rooms/{room_id}` | 不要令牌：`{"room_id", "title", "source"}`，不含成员和房主密钥 |
 | `POST /api/requests` | `{"query", "kind": "miss"\|"want"}`：记「没有我想看的」，和 Discord 共用每日限额 |
 | `GET /.well-known/apple-app-site-association` | Universal Links；`WATCH_APPLE_APP_ID` 没设时 404 |
