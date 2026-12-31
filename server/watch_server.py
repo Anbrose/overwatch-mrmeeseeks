@@ -1216,6 +1216,10 @@ class WatchServer:
             raise PlaylistError(NO_PLAYABLE, f"{self.vod_prepare_timeout:g} 秒内没找到能播的线路，资源站太慢") from None
         return vod_video(VodInfo(show, show.locate(ref_line, episode, line), line, resume), playlist.duration), playlist
 
+    async def fetch_vod_key(self, url: str) -> bytes:
+        """取一把密钥（离线下载用）；失败抛 PlaylistError。"""
+        return await fetch_key(self._vod_http(), url, self.allow_http)
+
     def attach_playlist(self, room: Room, playlist: Playlist) -> None:
         """把播放列表缓存在房间当前版本下；每次换视频成功后都要调用。"""
         self._playlists[(room.room_id, room.version)] = playlist

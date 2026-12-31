@@ -5,19 +5,24 @@ status 是 HTTP 接口用的状态码。意料之外的异常照常往外抛，�
 """
 from __future__ import annotations
 
+import asyncio
+import logging
+import re
 import secrets
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Sequence
 
 from tv_channels import Channel, ChannelTable, Match
-from vod_playlist import PlaylistError
+from vod_playlist import NO_PLAYABLE, PlaylistError
 from vod_search import SearchUnavailable, Show, VodSearch, normalize_title
 from watch_progress import Progress, ProgressStore, resume_target
 from watch_requests import AddResult, RequestStore
 from watch_rooms import Playback, Room, RoomManager, RoomsFull, TvRoomsFull
 from watch_server import TvUnavailable, WatchServer
 from watch_sources import Sources, VideoUnavailable
+
+log = logging.getLogger("mrmeeseeks.watch_service")
 
 SEARCH_TTL = 600            # 搜索结果保留多久（秒），过期后选不了
 MAX_QUERY_LEN = 50
@@ -29,6 +34,31 @@ REQUESTS_OFF = "这个功能没有启用。"
 NO_PROGRESS = "这里还没有一起看过的剧，先用 `@mrmeeseeks 一起看 <片名>` 开一个。"
 NO_PROGRESS_MATCH = "这里没有看过片名里带「{query}」的剧。"
 SHOW_GONE = "资源站上找不到「{title}」了，试试 `@mrmeeseeks 一起看 {title}` 重新搜。"
+DOWNLOAD_BUSY = "上一集还在准备，请稍等"
+KEY_FAILED = "这一集的解密密钥取不到，暂时下载不了，请稍后再试"
+
+KEYS_TIMEOUT = 45           # 下载时取齐一集所有密钥的总时限（秒）
+KEYS_CONCURRENCY = 8
+AES_KEY_BYTES = 16
+_KEY_REF = re.compile(r'^(#EXT-X-KEY:.*?URI=")key(\d+)(")', re.MULTILINE)
+
+
+def _drop_unused_keys(text: str) -> str:
+    """去掉没有管到任何片段的 #EXT-X-KEY 行（到下一个 KEY 行或列表结尾之前没有片段地址）。
+    广告块删掉后，它写在 #EXTINF 前面的 KEY 行还留着。"""
+    out: list[str] = []
+    pending: int | None = None          # 还没遇到片段的 KEY 行在 out 里的位置
+    for line in text.split("\n"):
+        if line.startswith("#EXT-X-KEY:"):
+            if pending is not None:
+                del out[pending]
+            pending = len(out)
+        elif line and not line.startswith("#"):
+            pending = None
+        out.append(line)
+    if pending is not None:
+        del out[pending]
+    return "\n".join(out)
 
 
 class ServiceError(Exception):
@@ -67,6 +97,16 @@ class SearchResult:
     at: float = 0.0
 
 
+@dataclass
+class Download:
+    """离线下载一集要用的东西。playlist 里的密钥地址是 key{n}，对应 keys[n]。"""
+    title: str
+    episode_name: str
+    duration: float
+    playlist: str
+    keys: list[bytes]
+
+
 class WatchService:
     def __init__(self, rooms: RoomManager, server: WatchServer | None, sources: Sources | None,
                  vod_search: VodSearch | None, tv_table: ChannelTable | None, progress: ProgressStore | None,
@@ -75,6 +115,7 @@ class WatchService:
         self.vod_search, self.tv_table, self.progress, self.requests = vod_search, tv_table, progress, requests
         self.clock = clock
         self._searches: dict[str, SearchResult] = {}
+        self._downloading: set[int | str] = set()      # 正在准备下载的用户
 
     @property
     def search_enabled(self) -> bool:
@@ -124,6 +165,58 @@ class WatchService:
     def _prune(self, now: float) -> None:
         for token in [t for t, r in self._searches.items() if now - r.at > SEARCH_TTL]:
             del self._searches[token]
+
+    # ---------------- 离线下载 ----------------
+    def episodes(self, token: str, index: int) -> tuple[Show, int, list[str]]:
+        """搜索结果里第 index 部剧：返回 (剧, 参照线路, 每一集的名字)。集的序号和开房用的一样。"""
+        result = self.get_search(token)
+        if not 0 <= index < len(result.shows):
+            raise ServiceError("bad_request", BAD_REQUEST, 400)
+        show = result.shows[index]
+        line = show.start_line()
+        return show, line, [show.episode_name(line, i) for i in range(show.episode_total(line))]
+
+    async def prepare_download(self, token: str, index: int, episode: int, who: int | str) -> Download:
+        """找能播的线路，取播放列表和全部密钥；不开房间。同一个 who 同时只能准备一集。"""
+        show, line, names = self.episodes(token, index)
+        if not 0 <= episode < len(names):
+            raise ServiceError("bad_request", BAD_REQUEST, 400)
+        if who in self._downloading:
+            raise ServiceError("busy", DOWNLOAD_BUSY, 429)
+        self._downloading.add(who)
+        try:
+            try:
+                _, playlist = await self.server.prepare_vod(show, episode, line)
+            except PlaylistError as e:
+                raise ServiceError("playlist_failed", e.text, 502) from e
+            # 被去掉的广告可能带自己的密钥：只取还引用着的，按原顺序重新从 0 编号
+            text = _drop_unused_keys(playlist.text)
+            used = sorted({int(m[2]) for m in _KEY_REF.finditer(text)})
+            text = _KEY_REF.sub(lambda m: f"{m[1]}key{used.index(int(m[2]))}{m[3]}", text)
+            keys = await self._fetch_keys([playlist.keys[n] for n in used])
+            return Download(show.title, names[episode], playlist.duration, text, keys)
+        finally:
+            self._downloading.discard(who)
+
+    async def _fetch_keys(self, urls: list[str]) -> list[bytes]:
+        limit = asyncio.Semaphore(KEYS_CONCURRENCY)
+
+        async def one(url: str) -> bytes:
+            async with limit:
+                key = await self.server.fetch_vod_key(url)
+            if len(key) != AES_KEY_BYTES:
+                raise PlaylistError(NO_PLAYABLE, f"密钥长度是 {len(key)} 字节，不是 {AES_KEY_BYTES}")
+            return key
+
+        tasks = [asyncio.ensure_future(one(u)) for u in urls]
+        try:
+            return await asyncio.wait_for(asyncio.gather(*tasks), KEYS_TIMEOUT)
+        except (PlaylistError, asyncio.TimeoutError) as e:
+            log.warning("download key unavailable: %s", e.detail if isinstance(e, PlaylistError) else "timeout")
+            raise ServiceError("playlist_failed", KEY_FAILED, 502) from e
+        finally:
+            for t in tasks:
+                t.cancel()
 
     # ---------------- 开房间 ----------------
     async def create_vod(self, show: Show, creator: Creator, line: int | None = None, episode: int = 0) -> Room:

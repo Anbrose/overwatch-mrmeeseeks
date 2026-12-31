@@ -8,6 +8,10 @@
 - GET  /api/search?q=                         → {"token", "channels": [{index, name}], "shows": [{index, title, year,
                                               type_name, episode_count, pic, seen}]}；台名精确匹配也只放进 channels
 - POST /api/rooms {"search", "kind": "vod"|"tv", "index"}   → 201 {"room_id", "title", "public_url", "host_url"}
+- GET  /api/episodes?search=&index=           index 是 shows 里的序号 → {"title", "episodes": [{index, name}]}
+- POST /api/downloads {"search", "index", "episode"}        离线下载一集（不开房间） → {"title", "episode_name",
+                                              "duration", "playlist", "keys": [base64]}；playlist 是 m3u8 文本，
+                                              密钥地址 key{n} 对应 keys[n]；同一用户同时只能准备一集（429 busy）
 - GET  /api/rooms/{room_id}                   不要令牌 → {"room_id", "title", "source"}；不返回成员和房主密钥
 - POST /api/requests {"query", "kind": "miss"|"want"}       → {"status", "remaining", "message"}
 - GET  /.well-known/apple-app-site-association   WATCH_APPLE_APP_ID 没设时 404
@@ -19,8 +23,10 @@
 """
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import re
 import time
 from typing import Callable
 
@@ -86,6 +92,8 @@ class WatchAPI:
         r.add_get("/api/search", self._guard(self._search, auth=True))
         r.add_post("/api/rooms", self._guard(self._create_room, auth=True))
         r.add_get("/api/rooms/{room_id}", self._guard(self._room))
+        r.add_get("/api/episodes", self._guard(self._episodes, auth=True))
+        r.add_post("/api/downloads", self._guard(self._download, auth=True))
         r.add_post("/api/requests", self._guard(self._request, auth=True))
         r.add_get("/.well-known/apple-app-site-association", self._aasa)
 
@@ -220,6 +228,27 @@ class WatchAPI:
         if room is None:
             return _error(404, "not_found", ROOM_NOT_FOUND)
         return _json({"room_id": room.room_id, "title": room.video.title, "source": room.video.source})
+
+    # ---------------- 离线下载 ----------------
+    async def _episodes(self, request: web.Request, user: AppUser) -> web.StreamResponse:
+        token, index = request.query.get("search"), request.query.get("index", "")
+        if not token or not re.fullmatch(r"[0-9]{1,9}", index):
+            return _bad_request()
+        show, _, names = self.service.episodes(token, int(index))
+        return _json({"title": show.title, "episodes": [{"index": i, "name": n} for i, n in enumerate(names)]})
+
+    async def _download(self, request: web.Request, user: AppUser) -> web.StreamResponse:
+        body = await self._body(request)
+        if body is None:
+            return _bad_request()
+        token, index, episode = body.get("search"), body.get("index"), body.get("episode")
+        if not isinstance(token, str) or not _is_int(index) or not _is_int(episode):
+            return _bad_request()
+        who = user.discord_user_id if user.linked else f"app:{user.id}"
+        d = await self.service.prepare_download(token, index, episode, who)
+        log.info("watch app user %s prepared download %r episode %d", user.id, d.title, episode)
+        return _json({"title": d.title, "episode_name": d.episode_name, "duration": float(d.duration),
+                      "playlist": d.playlist, "keys": [base64.b64encode(k).decode("ascii") for k in d.keys]})
 
     # ---------------- 求片 ----------------
     async def _request(self, request: web.Request, user: AppUser) -> web.StreamResponse:
