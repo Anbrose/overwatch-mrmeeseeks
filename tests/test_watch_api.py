@@ -25,6 +25,7 @@ from watch_progress import Progress, ProgressStore, seen_text  # noqa: E402
 from watch_requests import KIND_NOT_LISTED, RequestStore  # noqa: E402
 from watch_rooms import RoomManager, TvInfo, VodInfo, tv_video, vod_video  # noqa: E402
 import watch_server as ws_mod  # noqa: E402
+import watch_service  # noqa: E402
 from watch_api import setup_api  # noqa: E402
 from watch_service import WatchService  # noqa: E402
 
@@ -574,8 +575,33 @@ s1.ts
 KEYS = {"https://k.example.com/main1.key": b"A" * 16, "https://k.example.com/main2.key": bytes(range(16))}
 
 
+# 常见写法：广告的 KEY 行在 #EXTINF 前面，广告删掉后这行还在
+M3U8_AD_KEY_FIRST = """#EXTM3U
+#EXT-X-KEY:METHOD=AES-128,URI="https://k.example.com/main1.key"
+#EXTINF:100,
+s0.ts
+#EXT-X-DISCONTINUITY
+#EXT-X-KEY:METHOD=AES-128,URI="https://k.example.com/ad.key"
+#EXTINF:5,
+https://ad.example.com/x/ad.ts
+#EXT-X-DISCONTINUITY
+#EXT-X-KEY:METHOD=AES-128,URI="https://k.example.com/main2.key"
+#EXTINF:200,
+s1.ts
+#EXTINF:200,
+s2.ts
+#EXT-X-DISCONTINUITY
+#EXT-X-KEY:METHOD=AES-128,URI="https://k.example.com/ad2.key"
+#EXTINF:6,
+https://ad.example.com/x/tail.ts
+#EXT-X-ENDLIST
+"""
+
+
 class FakeDownloadPrep(FakePrep):
     def __init__(self):
+        self.m3u8, self.keys = M3U8, dict(KEYS)
+        self.key_raises, self.key_hangs = None, False
         self.playlist_error = self.key_error = False
         self.hold = None                       # 设成 Event 就让 prepare_vod 等它
         self.started = asyncio.Event()
@@ -588,13 +614,17 @@ class FakeDownloadPrep(FakePrep):
             await self.hold.wait()
         if self.playlist_error:
             raise PlaylistError("这一集暂时没有能播的片源", "来源1：超时")
-        return None, rewrite_media(M3U8, "https://a.example.com/v/index.m3u8")
+        return None, rewrite_media(self.m3u8, "https://a.example.com/v/index.m3u8")
 
     async def fetch_vod_key(self, url):
         self.fetched.append(url)
+        if self.key_hangs:
+            await asyncio.Event().wait()
+        if self.key_raises is not None:
+            raise self.key_raises
         if self.key_error:
             raise PlaylistError("这一集暂时没有能播的片源", "密钥 HTTP 403（k.example.com）")
-        return KEYS[url]
+        return self.keys[url]
 
 
 async def search_token(env, auth=None):
@@ -695,6 +725,51 @@ async def test_api_download_busy():
         await env.client.close()
 
 
+async def test_api_download_keys():
+    env = await make()
+    prep = env.svc.server = FakeDownloadPrep()
+    key_failed = (502, "playlist_failed", "这一集的解密密钥取不到，暂时下载不了，请稍后再试")
+    try:
+        _, auth = await env.login()
+        body = {"search": await search_token(env, auth), "index": 0, "episode": 0}
+
+        async def post():
+            return await env.client.post("/api/downloads", json=body, headers=auth)
+
+        prep.m3u8 = M3U8_AD_KEY_FIRST
+        r = await post()
+        d = await r.json()
+        check("广告 KEY 在 EXTINF 前：只返回正片用的密钥", r.status == 200
+              and [base64.b64decode(k) for k in d["keys"]] == list(KEYS.values()))
+        check("广告 KEY 在 EXTINF 前：不取广告密钥", sorted(prep.fetched) == sorted(KEYS))
+        lines = d.get("playlist", "").split("\n")
+        check("广告 KEY 在 EXTINF 前：只剩两行 KEY，编号 key0/key1",
+              [ln for ln in lines if ln.startswith("#EXT-X-KEY")]
+              == [f'#EXT-X-KEY:METHOD=AES-128,URI="key{n}"' for n in (0, 1)]
+              and sum(ln.endswith(".ts") for ln in lines) == 3 and "#EXT-X-ENDLIST" in lines)
+
+        prep.m3u8 = M3U8
+        for size in (15, 17, 32):
+            prep.keys = {**KEYS, "https://k.example.com/main2.key": b"x" * size}
+            check(f"密钥 {size} 字节：502", await err_of(await post()) == key_failed)
+        prep.keys = dict(KEYS)
+
+        timeout, watch_service.KEYS_TIMEOUT = watch_service.KEYS_TIMEOUT, 0.05
+        try:
+            prep.key_hangs = True
+            check("密钥超时：502", await err_of(await post()) == key_failed)
+        finally:
+            prep.key_hangs, watch_service.KEYS_TIMEOUT = False, timeout
+        check("密钥超时后名额放开", (await post()).status == 200)
+
+        prep.key_raises = RuntimeError("boom")
+        check("取密钥出意外异常：500", (await err_of(await post()))[:2] == (500, "internal"))
+        prep.key_raises = None
+        check("意外异常后名额放开", (await post()).status == 200)
+    finally:
+        await env.client.close()
+
+
 async def test_api_download_guest():
     env = await make(open_access=True)
     env.svc.server = FakeDownloadPrep()
@@ -728,6 +803,7 @@ async def main():
     await test_api_episodes()
     await test_api_download()
     await test_api_download_busy()
+    await test_api_download_keys()
     await test_api_download_guest()
 
 

@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Sequence
 
 from tv_channels import Channel, ChannelTable, Match
-from vod_playlist import PlaylistError
+from vod_playlist import NO_PLAYABLE, PlaylistError
 from vod_search import SearchUnavailable, Show, VodSearch, normalize_title
 from watch_progress import Progress, ProgressStore, resume_target
 from watch_requests import AddResult, RequestStore
@@ -39,7 +39,26 @@ KEY_FAILED = "这一集的解密密钥取不到，暂时下载不了，请稍后
 
 KEYS_TIMEOUT = 45           # 下载时取齐一集所有密钥的总时限（秒）
 KEYS_CONCURRENCY = 8
+AES_KEY_BYTES = 16
 _KEY_REF = re.compile(r'^(#EXT-X-KEY:.*?URI=")key(\d+)(")', re.MULTILINE)
+
+
+def _drop_unused_keys(text: str) -> str:
+    """去掉没有管到任何片段的 #EXT-X-KEY 行（到下一个 KEY 行或列表结尾之前没有片段地址）。
+    广告块删掉后，它写在 #EXTINF 前面的 KEY 行还留着。"""
+    out: list[str] = []
+    pending: int | None = None          # 还没遇到片段的 KEY 行在 out 里的位置
+    for line in text.split("\n"):
+        if line.startswith("#EXT-X-KEY:"):
+            if pending is not None:
+                del out[pending]
+            pending = len(out)
+        elif line and not line.startswith("#"):
+            pending = None
+        out.append(line)
+    if pending is not None:
+        del out[pending]
+    return "\n".join(out)
 
 
 class ServiceError(Exception):
@@ -171,8 +190,9 @@ class WatchService:
             except PlaylistError as e:
                 raise ServiceError("playlist_failed", e.text, 502) from e
             # 被去掉的广告可能带自己的密钥：只取还引用着的，按原顺序重新从 0 编号
-            used = sorted({int(m[2]) for m in _KEY_REF.finditer(playlist.text)})
-            text = _KEY_REF.sub(lambda m: f"{m[1]}key{used.index(int(m[2]))}{m[3]}", playlist.text)
+            text = _drop_unused_keys(playlist.text)
+            used = sorted({int(m[2]) for m in _KEY_REF.finditer(text)})
+            text = _KEY_REF.sub(lambda m: f"{m[1]}key{used.index(int(m[2]))}{m[3]}", text)
             keys = await self._fetch_keys([playlist.keys[n] for n in used])
             return Download(show.title, names[episode], playlist.duration, text, keys)
         finally:
@@ -183,7 +203,10 @@ class WatchService:
 
         async def one(url: str) -> bytes:
             async with limit:
-                return await self.server.fetch_vod_key(url)
+                key = await self.server.fetch_vod_key(url)
+            if len(key) != AES_KEY_BYTES:
+                raise PlaylistError(NO_PLAYABLE, f"密钥长度是 {len(key)} 字节，不是 {AES_KEY_BYTES}")
+            return key
 
         tasks = [asyncio.ensure_future(one(u)) for u in urls]
         try:
