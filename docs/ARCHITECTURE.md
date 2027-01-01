@@ -43,7 +43,7 @@
 | `server/tv_relay.py` | 一起看电视直播的中继：每个 (房间, 版本) 一个 `LiveStream`，把上游媒体列表改写成只含本站 `/tv/...` 路径的列表（1 秒内的请求合并），按编号转发分片（缓存 12 个、单个上限 20 MB），判定断流（10 秒没有列表、10 秒没有新分片——序号和最后一个分片地址都不变——或连续 3 个分片失败） |
 | `server/watch_server.py` | 一起看 HTTP / WebSocket 服务（aiohttp）：首页（输房间号进房）、房间页、静态文件、同步协议、B 站转流和 MPD、vod 播放列表（带 CORS，给 Chromecast 接收端）、电视直播中继和自动换源（`prepare_tv`）、房间里搜片换片和片单（`search` / `switch_show` / `queue_*` 消息，最后一集播完 `_auto_queue` 接片单第一部）、管理后台（`/admin`，密钥 + 密码登录、房间快照、资源用量）、地区限制的拦截点 |
 | `server/watch_service.py` | 一起看服务层：搜索（影视 + 台名）、台名匹配、建 vod / 电视 / 链接房间、「没有我想看的」记录。Discord bot 和 App 的 `/api/*` 调同一个 `WatchService`；`Creator.app_user` 非空表示 App 开的房间。不依赖 Discord |
-| `server/watch_tvs.py` | 绑定的电视（`STATE_DIR/watch_tvs.json`）：电视首页轮询 `/device` 拿 4 位配对码（内存里，10 分钟换新），Discord `@mrmeeseeks 电视 <码>` 绑给发消息的人；设备令牌由服务器发、存电视 localStorage，这里只存 SHA-256 摘要；每人最多 10 台、可起名、同名替换、解绑 |
+| `server/watch_tvs.py` | 绑定的电视（`STATE_DIR/watch_tvs.json`）：电视首页轮询 `/device` 拿 4 位配对码（内存里，10 分钟换新），Discord `@mrmeeseeks 电视 <码>` 绑到发消息的频道（这个频道里开的房间电视都进去）；设备令牌由服务器发、存电视 localStorage，这里只存 SHA-256 摘要；每个频道最多 10 台、不起名叫频道名、同名替换；替换和解绑只限绑的人或有「管理频道」权限的人；以前按人绑的（没有 channel_id）读的时候丢掉 |
 | `server/app_users.py` | App 用户存储（`STATE_DIR/watch_app_users.json`）：管理后台发 8 位邀请码（7 天有效、一次性），App 用邀请码换令牌；令牌和邀请码只存 SHA-256 摘要；每人一个有效令牌；可作废；Discord 关联可选：关联的用户进度按频道、求片按 Discord 用户 ID 与 Discord 共用，没关联的按 `app:<id>` 单独记（房主找回对两者都开放） |
 | `server/watch_api.py` | App 的 HTTP 接口（`setup_api` 挂在 `WatchServer.app` 上）：`/api/*` 和 `/.well-known/apple-app-site-association`，见下方「App 接口」 |
 | `server/watch_ui.py` | 一起看的 Discord 部分：房间卡片（只有公开链接）、房主链接文案（bot 私信或 ephemeral 发给发起人）、搜索选单（`DynamicItem`，含部分匹配的电视台）、人数更新、「没有我想看的」/「我正在寻找这一部影视资源」按钮（`RequestButton`，片名在 custom_id 里） |
@@ -99,7 +99,7 @@
 | 路由 | 说明 |
 |---|---|
 | `GET /` | 首页（`join.html`，电视浏览器用）：绑定电视的配对码 / 等待开房，以及输房间号进房的表单（表单不需要 JS） |
-| `POST /device` | 绑定电视的轮询（见 `watch_tvs.py`）：`{device}` → 没绑定 `{paired: false, code, expires_in}`，绑定了 `{paired: true, name, owner, room, rooms}`（`rooms` 是主人所有还没结束的房间 `[{id, title, live, people}]`，最新开的在前，`people` 是在场的手机、电脑数，不算电视；`room` 是其中第一个或 null）；令牌没带或不认识时多回一个新的 `device`。首页每 3 秒、电视浏览器里的房间页每 5 秒问一次：每个房间只自动进一次（localStorage `watchTvFollowed`），房间结束 5 秒后回首页。主人开着好几个房间时首页列出来让人选；电视在房间里、主人又开了新房间时，房间里还有非电视的人就只弹提示（问过的记在 `watchTvPrompted`），只剩电视就自动跳 |
+| `POST /device` | 绑定电视的轮询（见 `watch_tvs.py`）：`{device}` → 没绑定 `{paired: false, code, expires_in}`，绑定了 `{paired: true, name, channel, owner, room, rooms}`（`rooms` 是电视绑的频道里所有还没结束的房间，谁开的都算 `[{id, title, live, people}]`，最新开的在前，`people` 是在场的手机、电脑数，不算电视；`room` 是其中第一个或 null）；令牌没带或不认识时多回一个新的 `device`。首页每 3 秒、电视浏览器里的房间页每 5 秒问一次：每个房间只自动进一次（localStorage `watchTvFollowed`），房间结束 5 秒后回首页。频道里开着好几个房间时首页列出来让人选；电视在房间里、频道里又开了新房间时，房间里还有非电视的人就只弹提示（问过的记在 `watchTvPrompted`），只剩电视就自动跳 |
 | `GET /j?c=<房间号>` | 去空格横线、转小写后，房间存在就 303 到 `/r/<id>`，否则 404 回首页并提示 |
 | `GET /r/{room_id}` | 房间页（`index.html`）；房主链接带 `?k=<密钥>`，页面连上后会把它从地址栏去掉。房间不存在返回「房间不存在或已经结束」 |
 | `GET /static/{name}` | `player.js`、`cast.js`、`style.css` 等静态文件（白名单 `STATIC_FILES`） |

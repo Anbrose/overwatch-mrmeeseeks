@@ -15,8 +15,9 @@
   @mrmeeseeks region <赛区> [off]       把当前频道绑定成某赛区的频道（赛事推送和开播通知共用），见 regions.py
   @mrmeeseeks live add|remove|list     按赛区登记 B 站直播间，开播时通知，见 live_watch.py
   @mrmeeseeks 一起看 <链接、片名或台名>  开一起看房间（B 站 / YouTube 链接，按片名搜影视，或按台名看电视直播；也可写 watch），见 watch_ui.py
-  @mrmeeseeks 电视 [配对码 [名字]]  绑定电视：电视打开一起看首页显示配对码，绑定后你开的房间电视自动进去；
-                         不带参数列出你的电视，`电视 解绑 <名字|全部>` 解绑，见 watch_tvs.py（也可写 tv）
+  @mrmeeseeks 电视 [配对码 [名字]]  绑定电视：电视打开一起看首页显示配对码，在哪个频道发就绑到哪个频道，之后这个
+                         频道里开的房间电视自动进去；不带参数列出这个频道的电视，`电视 解绑 <名字|全部>` 解绑（绑的人或
+                         频道管理员），见 watch_tvs.py（也可写 tv）
   @mrmeeseeks <问题>     英雄问答（数值、补丁、几枪击杀），见 hero_qa.py
 
 功能许愿频道（WISH_CHANNEL_ID）只接受表单提交，见 wishes.py；许愿子区里的 @ 用来改方案，见 wish_plan.py。
@@ -87,7 +88,7 @@ from watch_rooms import RoomManager
 from watch_schedule import (LATE_LIMIT, MAX_PER_CHANNEL as SCHEDULE_MAX, ScheduleFull, ScheduleStore, WhenError,
                             parse_when, when_text)
 from watch_store import RoomStore
-from watch_tvs import NAME_MAX, MAX_PER_USER, TooManyTvs, TvDeviceStore
+from watch_tvs import NAME_MAX, MAX_PER_CHANNEL, NameTaken, TooManyTvs, TvDeviceStore
 from app_users import AppUserStore
 from watch_api import setup_api
 from watch_server import WatchServer, load_admin_key
@@ -152,7 +153,7 @@ WATCH_HELP_TEXT = (
     "**一起看**\n"
     "`@mrmeeseeks 一起看 <B站或YouTube链接、片名或台名>` 开一个同步播放的房间（也可以写 `watch`）\n"
     "`@mrmeeseeks 继续 [片名]` 接着这个频道上次看的剧，开在上次那一集、停在上次的位置（也可以写 `continue`）\n"
-    "`@mrmeeseeks 电视 <配对码> [名字]` 绑定电视：之后你开的房间电视自己进去；`电视` 列出，`电视 解绑 <名字|全部>`\n"
+    "`@mrmeeseeks 电视 <配对码> [名字]` 绑定电视（在电视专属的频道里发）：之后这个频道开的房间电视自己进去；`电视` 列出，`电视 解绑 <名字|全部>`\n"
     "`@mrmeeseeks 约 <时间> <片名>` 约大家一起看（悉尼时间，如 `约 今晚8点 绝命毒师`）：点「我要来」的人开始前 5 分钟被 @，"
     "到点自动开房；`约` 列出这里的约定（也可以写 `schedule`）\n"
     "`@mrmeeseeks 追更` 这里近 30 天一起看过的剧出了新集，每天 18:00 在这里提醒；`追更 关 <片名>` / `追更 开 <片名>`（也可以写 `follow`）\n"
@@ -732,47 +733,73 @@ class MeeseeksBot(discord.Client):
         await channel.get_partial_message(message_id).edit(content=text, view=view,
                                                            allowed_mentions=discord.AllowedMentions.none())
 
+    @staticmethod
+    def _tv_admin(message: discord.Message) -> bool:
+        """能解绑、替换别人绑的电视：有这个频道的「管理频道」权限。"""
+        try:
+            return bool(message.channel.permissions_for(message.author).manage_channels)
+        except Exception:
+            return False
+
     async def _tv(self, message: discord.Message, arg: str) -> None:
-        """绑定电视（watch_tvs）：`电视 <配对码> [名字]` 绑定，`电视` 列出，`电视 解绑 <名字|全部>` 解绑。"""
+        """绑定电视（watch_tvs）：在哪个频道发就绑到哪个频道。`电视 <配对码> [名字]` 绑定，`电视` 列出这个频道的，
+        `电视 解绑 <名字|全部>` 解绑（绑的人或频道管理员）。"""
         tvs = self.watch_server.tv_devices if self.watch_server is not None else None
         if tvs is None:
             await message.reply("一起看功能没有启用。")
             return
-        user = message.author
+        none = discord.AllowedMentions.none()
+        if getattr(message, "guild", None) is None:
+            await message.reply("电视要绑到服务器里的频道：到电视专属的频道里发 `@mrmeeseeks 电视 <配对码>`。",
+                                allowed_mentions=none)
+            return
+        user, channel = message.author, message.channel
+        channel_name = str(getattr(channel, "name", "") or "")
         head, _, rest = arg.strip().partition(" ")
         rest = rest.strip()
-        none = discord.AllowedMentions.none()
         if not head or head.lower() in ("列表", "list"):
-            mine = tvs.for_user(user.id)
-            if not mine:
-                text = (f"你还没有绑定电视。电视浏览器打开 {self.watch_ui.public_url if self.watch_ui else '一起看首页'}，"
-                        "照着屏幕上的配对码发 `@mrmeeseeks 电视 <配对码>`。")
+            here = tvs.for_channel(channel.id)
+            if not here:
+                text = (f"这个频道还没有绑定电视。电视浏览器打开 "
+                        f"{self.watch_ui.public_url if self.watch_ui else '一起看首页'}，"
+                        "在这里发屏幕上的配对码：`@mrmeeseeks 电视 <配对码>`。")
             else:
-                text = "你的电视：" + "、".join(f"「{d.name}」" for d in mine) + "。你开的房间它们会自动进去。"
+                text = ("这个频道的电视：" + "、".join(f"「{d.name}」（{d.user_name or '有人'}绑的）" for d in here)
+                        + "。这个频道里开的房间它们会自动进去。")
             await message.reply(text, allowed_mentions=none)
             return
         if head in ("解绑", "删除") or head.lower() in ("remove", "unpair"):
             if not rest:
                 await message.reply("用法：`@mrmeeseeks 电视 解绑 <名字>`，或 `电视 解绑 全部`", allowed_mentions=none)
                 return
-            gone = tvs.remove(user.id, rest)
-            await message.reply("已解绑：" + "、".join(f"「{d.name}」" for d in gone) if gone
-                                else f"你没有叫「{rest}」的电视。发 `@mrmeeseeks 电视` 看看你的电视叫什么。",
-                                allowed_mentions=none)
+            gone, denied = tvs.remove(channel.id, rest, user.id, self._tv_admin(message))
+            parts = []
+            if gone:
+                parts.append("已解绑：" + "、".join(f"「{d.name}」" for d in gone))
+            if denied:
+                parts.append("、".join(f"「{d.name}」" for d in denied) + "不是你绑的，只有绑它的人或频道管理员能解绑。")
+            if not parts:
+                parts.append(f"这个频道没有叫「{rest}」的电视。发 `@mrmeeseeks 电视` 看看这里的电视叫什么。")
+            await message.reply("\n".join(parts), allowed_mentions=none)
             return
         if not re.fullmatch(r"\d{4}", head):
-            await message.reply("用法：`@mrmeeseeks 电视 <电视上的 4 位配对码> [名字]`，名字可以不写，"
+            await message.reply("用法：`@mrmeeseeks 电视 <电视上的 4 位配对码> [名字]`，名字可以不写（就叫频道名），"
                                 f"最多 {NAME_MAX} 个字。", allowed_mentions=none)
             return
         try:
-            device = tvs.claim(head, user.id, user.display_name, rest)
+            device = tvs.claim(head, channel.id, channel_name, user.id, user.display_name, rest,
+                               admin=self._tv_admin(message))
         except TooManyTvs:
-            await message.reply(f"你已经绑定了 {MAX_PER_USER} 台电视，先解绑一台再来。", allowed_mentions=none)
+            await message.reply(f"这个频道已经绑了 {MAX_PER_CHANNEL} 台电视，先解绑一台再来。", allowed_mentions=none)
+            return
+        except NameTaken as e:
+            await message.reply(f"这个频道已经有一台叫「{e.device.name}」的电视（{e.device.user_name or '别人'}绑的）。"
+                                "给这台起个别的名字：`@mrmeeseeks 电视 <配对码> <名字>`。", allowed_mentions=none)
             return
         if device is None:
             await message.reply("没有这个配对码，或者已经过期了。看看电视上现在显示的是哪 4 位数。", allowed_mentions=none)
             return
-        await message.reply(f"✅ 绑定好了：「{device.name}」。以后你开的一起看房间，这台电视会自动进去。",
+        await message.reply(f"✅ 绑定好了：「{device.name}」。以后在这个频道里开的一起看房间，这台电视会自动进去。",
                             allowed_mentions=none)
 
     async def _watch(self, message: discord.Message, arg: str) -> None:

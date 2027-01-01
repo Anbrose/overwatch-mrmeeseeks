@@ -1,10 +1,13 @@
-"""一起看：绑定电视。电视浏览器打开首页显示一个 4 位配对码，有人在 Discord 里 `@mrmeeseeks 电视 <配对码>`，
-这台电视就归他；之后他开的房间，电视自动进去（网页每隔几秒问一次 /device，见 watch_server）。
+"""一起看：绑定电视。电视浏览器打开首页显示一个 4 位配对码，有人在某个 Discord 频道里 `@mrmeeseeks 电视 <配对码>`，
+这台电视就绑到这个频道；之后这个频道里开的房间（不管谁开的），电视自动进去（网页每隔几秒问一次 /device，见 watch_server）。
+一般是每台电视建一个专属频道。
 
 - 设备令牌由服务器发，存在电视浏览器的 localStorage；这里只存 SHA-256 摘要，不存明文，也不写日志。
 - 配对码只在内存里，PAIR_TTL 秒后换新的；还没配对的电视不落盘。
-- 一个人可以绑多台电视，各起一个名字（默认「电视1」「电视2」…）。
-存储：{"devices": [{id, token_hash, name, user_id, user_name, paired_at}]}
+- 一个频道可以绑几台电视（最多 MAX_PER_CHANNEL），各有名字；不起名就叫频道名。同一个频道里同名的再配对会替换旧的
+  （电视清了浏览器数据重新配对），但只有当初绑它的人或频道管理员能替换、解绑（见 claim / remove 的 admin）。
+- 以前按人绑的电视（存储里没有 channel_id）读的时候丢掉，电视回到配对码画面，在它的频道里重新配对一次。
+存储：{"devices": [{id, token_hash, name, channel_id, channel_name, user_id, user_name, paired_at}]}
 """
 from __future__ import annotations
 
@@ -26,18 +29,28 @@ PAIR_TTL = 600              # 配对码有效期（秒）
 CODE_LENGTH = 4
 MAX_PENDING = 2000          # 同时等配对的电视上限（防止有人刷令牌把配对码占满）
 NAME_MAX = 20
-MAX_PER_USER = 10
+MAX_PER_CHANNEL = 10
 
 
 class TooManyTvs(Exception):
-    """这个人名下的电视已经到 MAX_PER_USER 台了。"""
+    """这个频道的电视已经到 MAX_PER_CHANNEL 台了。"""
+
+
+class NameTaken(Exception):
+    """频道里已经有同名的电视，是别人绑的（又不是管理员），不能替换。device 是那台。"""
+
+    def __init__(self, device: "TvDevice"):
+        super().__init__(device.name)
+        self.device = device
 
 
 @dataclass
 class TvDevice:
     id: str
     name: str
-    user_id: int
+    channel_id: int           # 绑在哪个 Discord 频道：这个频道里开的房间电视会进去
+    channel_name: str         # 配对时的频道名，只用来显示
+    user_id: int              # 谁绑的（他和频道管理员能解绑）
     user_name: str
     paired_at: float
 
@@ -90,13 +103,21 @@ class TvDeviceStore:
                 bad = None
             log.error("Could not read %s; moved aside to %s and starting with no paired TVs", self.path, bad)
             return
+        legacy = 0
         for i, r in enumerate(items):
+            if isinstance(r, dict) and "channel_id" not in r and "token_hash" in r:
+                legacy += 1                  # 以前按人绑的：丢掉，电视重新显示配对码
+                continue
             try:
-                self._devices[str(r["token_hash"])] = TvDevice(str(r["id"]), clean_name(str(r["name"])),
-                                                               int(r["user_id"]), str(r.get("user_name", "")),
-                                                               float(r["paired_at"]))
+                self._devices[str(r["token_hash"])] = TvDevice(
+                    str(r["id"]), clean_name(str(r["name"])), int(r["channel_id"]), str(r.get("channel_name", "")),
+                    int(r["user_id"]), str(r.get("user_name", "")), float(r["paired_at"]))
             except Exception:
                 log.warning("Skipping malformed TV row %d in %s", i, self.path)
+        if legacy:
+            log.info("Dropped %d TV(s) paired to a person (TVs are paired to a channel now); they need to re-pair",
+                     legacy)
+            self._save()
 
     def _save(self) -> None:
         if self.path is None:
@@ -105,7 +126,8 @@ class TvDeviceStore:
             log.error("Not saving %s: it could not be read at startup", self.path)
             return
         folder = os.path.dirname(os.path.abspath(self.path))
-        rows = [{"id": d.id, "token_hash": h, "name": d.name, "user_id": d.user_id, "user_name": d.user_name,
+        rows = [{"id": d.id, "token_hash": h, "name": d.name, "channel_id": d.channel_id,
+                 "channel_name": d.channel_name, "user_id": d.user_id, "user_name": d.user_name,
                  "paired_at": d.paired_at} for h, d in self._devices.items()]
         try:
             os.makedirs(folder, exist_ok=True)
@@ -153,46 +175,52 @@ class TvDeviceStore:
         return self._devices.get(_hash(token)) if isinstance(token, str) else None
 
     # ---------------- Discord 指令 ----------------
-    def claim(self, code: str, user_id: int, user_name: str, name: str = "") -> TvDevice | None:
-        """配对码对得上就把那台电视绑给 user_id；没有这个码（输错或过期）返回 None。
-        name 空就起「电视N」；同名的会先把旧的那台解绑（同一个人重新配对同一个位置的电视）。
-        名下已经有 MAX_PER_USER 台（不算会被替换的同名那台）抛 TooManyTvs，配对码留着还能用。"""
+    def claim(self, code: str, channel_id: int, channel_name: str, user_id: int, user_name: str, name: str = "",
+              admin: bool = False) -> TvDevice | None:
+        """配对码对得上就把那台电视绑到 channel_id；没有这个码（输错或过期）返回 None。
+        name 空就用频道名（频道名也空就叫「电视」）。频道里已经有同名的：是 user_id 自己绑的或 admin 就替换掉旧的，
+        否则抛 NameTaken。频道里已经有 MAX_PER_CHANNEL 台（不算会被替换的那台）抛 TooManyTvs。抛错时配对码留着还能用。"""
         now = self.clock()
         self._prune(now)
         code = re.sub(r"\s", "", code or "")
         h = self._codes.get(code)
         if h is None:
             return None
-        name = clean_name(name)
-        mine = self.for_user(user_id)
-        if len([d for d in mine if d.name != name]) >= MAX_PER_USER:
+        name = clean_name(name) or clean_name(channel_name) or "电视"
+        here = self.for_channel(channel_id)
+        same = [d for d in here if d.name == name]
+        for d in same:
+            if d.user_id != user_id and not admin:
+                raise NameTaken(d)
+        if len(here) - len(same) >= MAX_PER_CHANNEL:
             raise TooManyTvs()
         del self._codes[code]
         self._pending.pop(h, None)
-        if name:
-            for h2 in [h2 for h2, d in self._devices.items() if d.user_id == user_id and d.name == name]:
-                del self._devices[h2]
-        else:
-            taken = {d.name for d in mine}
-            name = next(f"电视{i}" for i in range(1, len(taken) + 2) if f"电视{i}" not in taken)
-        device = self._devices[h] = TvDevice(secrets.token_urlsafe(6), name, user_id, user_name, now)
+        for h2 in [h2 for h2, d in self._devices.items() if d.channel_id == channel_id and d.name == name]:
+            del self._devices[h2]
+        device = self._devices[h] = TvDevice(secrets.token_urlsafe(6), name, channel_id, channel_name,
+                                             user_id, user_name, now)
         self._save()
-        log.info("watch TV %s paired to user %s", device.id, user_id)
+        log.info("watch TV %s paired to channel %s by user %s", device.id, channel_id, user_id)
         return device
 
     def all(self) -> list[TvDevice]:
         return sorted(self._devices.values(), key=lambda d: d.paired_at)
 
-    def for_user(self, user_id: int) -> list[TvDevice]:
-        return sorted((d for d in self._devices.values() if d.user_id == user_id), key=lambda d: d.paired_at)
+    def for_channel(self, channel_id: int) -> list[TvDevice]:
+        return sorted((d for d in self._devices.values() if d.channel_id == channel_id), key=lambda d: d.paired_at)
 
-    def remove(self, user_id: int, name: str) -> list[TvDevice]:
-        """解绑 user_id 名下叫 name 的电视；name 是「全部」/ all 时解绑他所有的。返回解绑了哪些。"""
+    def remove(self, channel_id: int, name: str, user_id: int, admin: bool = False
+               ) -> tuple[list[TvDevice], list[TvDevice]]:
+        """解绑这个频道里叫 name 的电视；name 是「全部」/ all 时是这个频道所有的。
+        只有绑它的人（user_id）或 admin 能解绑。返回 (解绑了的, 没权限解绑的)。"""
         name = clean_name(name)
         every = name.lower() in ("全部", "all")
-        gone = [(h, d) for h, d in self._devices.items() if d.user_id == user_id and (every or d.name == name)]
+        match = [(h, d) for h, d in self._devices.items()
+                 if d.channel_id == channel_id and (every or d.name == name)]
+        gone = [(h, d) for h, d in match if admin or d.user_id == user_id]
         for h, _ in gone:
             del self._devices[h]
         if gone:
             self._save()
-        return [d for _, d in gone]
+        return [d for _, d in gone], [d for h, d in match if (h, d) not in gone]

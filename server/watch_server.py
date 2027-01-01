@@ -3,8 +3,9 @@
 路由：
 - GET /                                        首页：输房间号进房（电视浏览器用）；GET /j?c=<房间号> 规范化后 303 到 /r/，没有就 404
 - POST /device {device: 令牌|null}               绑定电视用（见 watch_tvs）：电视网页每隔几秒问一次。没绑定 →
-                                               {paired: false, code, expires_in}；绑定了 → {paired: true, name, owner,
-                                               room: {id, title}|null}（room 是主人最新开的、还没结束的房间）。
+                                               {paired: false, code, expires_in}；绑定了 → {paired: true, name, channel,
+                                               owner, room, rooms}（rooms 是电视绑的频道里还没结束的房间，最新的在前；
+                                               room 是其中第一个或 null）。
                                                令牌没带或不认识时回复里多一个 device（新令牌，网页存起来）；没配 tv_devices 时 404
 - GET /r/{room_id}                          房间页（index.html）；房间不存在 → 404 页面
 - GET /static/{name}                        watch_web 下白名单里的文件
@@ -476,18 +477,19 @@ class WatchServer:
         if issued is not None:
             out["device"] = issued
         if device is not None:
-            rooms = self._tv_rooms(device.user_id)
-            out.update(name=device.name, owner=device.user_name, room=rooms[0] if rooms else None, rooms=rooms)
+            rooms = self._tv_rooms(device.channel_id)
+            out.update(name=device.name, channel=device.channel_name, owner=device.user_name,
+                       room=rooms[0] if rooms else None, rooms=rooms)
         elif pending is not None:
             out.update(code=pending.code, expires_in=max(0, round(pending.expires - self.tv_devices.clock())))
         else:
             out["code"] = None      # 等配对的电视太多了，稍后再试
         return web.json_response(out, headers={"Cache-Control": "no-store"})
 
-    def _tv_rooms(self, user_id: int) -> list[dict]:
-        """主人还没结束的房间，最新开的在前。只有一个时电视自动进去；好几个时电视首页列出来让人选
-        （live：直播；people：在场的手机、电脑数，不算电视）。"""
-        mine = sorted((r for r in self.rooms.active() if r.creator_id == user_id),
+    def _tv_rooms(self, channel_id: int) -> list[dict]:
+        """电视绑的频道里还没结束的房间（不管谁开的），最新开的在前。只有一个时电视自动进去；好几个时电视首页
+        列出来让人选（live：直播；people：在场的手机、电脑数，不算电视）。"""
+        mine = sorted((r for r in self.rooms.active() if channel_id and r.channel_id == channel_id),
                       key=lambda r: r.created_at, reverse=True)
         return [{"id": r.room_id, "title": r.video.title, "live": r.video.tv is not None,
                  "people": sum(1 for m in r.present() if not m.tv)} for r in mine]

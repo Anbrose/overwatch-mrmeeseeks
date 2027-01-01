@@ -1,14 +1,14 @@
-"""绑定的电视遇到主人开着好几个房间：真实 WatchServer + 真实 Chrome。
+"""绑定的电视遇到绑的频道里开着好几个房间：真实 WatchServer + 真实 Chrome。
 
 运行：python tests/test_watch_lab_tv_pick.py [--headed]
 需要和 tests/test_watch_lab_pip.py 一样：playwright、Chrome / Edge、ffmpeg、联网；缺了就 SKIP。约 1 分钟。
 
 场景：
-- 主人开着两个房间，电视打开首页 → 列出两个（最新的在上、焦点在第一个），遥控器 ↓ + 确认 → 进旧的那个，
+- 频道里开着两个房间，电视打开首页 → 列出两个（最新的在上、焦点在第一个），遥控器 ↓ + 确认 → 进旧的那个，
   不会马上被拉去最新的；
-- 电视所在的房间还有手机在看时，主人又开了一个 → 不跳，弹「又开了一个房间」，确认键（焦点在「去看」）→ 过去；
-- 电视所在的房间只剩电视时，主人又开了一个 → 照旧自动跳过去；
-- 主人只开着一个房间 → 首页照旧自动进去。
+- 电视所在的房间还有手机在看时，频道里又开了一个 → 不跳，弹「又开了一个房间」，确认键（焦点在「去看」）→ 过去；
+- 电视所在的房间只剩电视时，频道里又开了一个 → 照旧自动跳过去；
+- 频道里只开着一个房间 → 首页照旧自动进去。
 """
 import argparse
 import asyncio
@@ -46,7 +46,7 @@ async def main(args):
         tvs = watch_tvs.TvDeviceStore(None)
         b.server.tv_devices = tvs
         token, _, pending = tvs.poll(None)
-        tvs.claim(pending.code, 2, "实验", "客厅")          # Bench.make_room 的房间都是 creator_id 2 开的
+        tvs.claim(pending.code, 1, "客厅电视", 2, "实验")   # Bench.make_room 的房间都开在频道 1
 
         one = await b.make_room(b.show("只有一个", {"线路1": [tail]}))
 
@@ -66,6 +66,9 @@ async def main(args):
         await asyncio.sleep(0.3)
         rows = await page.evaluate("Array.from(document.querySelectorAll('#pick-list .go')).map(b => b.textContent)")
         focus = await page.evaluate("document.activeElement && document.activeElement.textContent")
+        head = await page.evaluate("document.getElementById('paired-name').textContent + ' | ' + "
+                                   "document.getElementById('pick-head').textContent")
+        check("首页写着绑在哪个频道", head == "已绑定：#客厅电视 | 这个频道开着 2 个房间，选一个看", head)
         check("开着两个房间：列出来，最新的在上面", len(rows) == 2 and rows[0].startswith("新房间") and "最新开的" in rows[0]
               and rows[1].startswith("旧房间"), str(rows))
         check("焦点落在第一个", focus and focus.startswith("新房间"), str(focus))
@@ -100,7 +103,7 @@ async def main(args):
 
         await asyncio.sleep(2.0)
         fourth = await b.make_room(b.show("第四个", {"线路1": [tail]}))
-        check("这里只剩电视：主人又开了一个 → 照旧自动跳过去", await wait_url(page, fourth.room_id, 15000))
+        check("这里只剩电视：频道里又开了一个 → 照旧自动跳过去", await wait_url(page, fourth.room_id, 15000))
 
         errors = [m for c in (tv, phone) for m in c.console if m.startswith("pageerror")]
         check("页面没有报错", not errors, "; ".join(errors[:3]))

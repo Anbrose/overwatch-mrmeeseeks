@@ -208,7 +208,7 @@ def test_seed_contacts():
         reqs.add("老友记", KIND_NO_RESULTS, "app:u1", "App 用户", 0)
         tvs = TvDeviceStore(None)
         _, _, pending = tvs.poll(None)
-        tvs.claim(pending.code, 61, "绑电视的")
+        tvs.claim(pending.code, 900, "电视频道", 61, "绑电视的")
         rooms = RoomManager()
         rooms.create(1, 71, "开房的", Video("youtube", "x", 1, "t", None, "https://youtu.be/x"))
         rooms.create(0, 0, "App", Video("youtube", "y", 1, "t", None, "https://youtu.be/y"), app_user="u2")
